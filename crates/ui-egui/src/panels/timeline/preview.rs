@@ -165,6 +165,12 @@ impl Preview {
     pub fn is_running(&self) -> bool {
         self.clip.running || self.line.is_some()
     }
+
+    /// Ends what the gesture showed, without a commit or a cancel from it.
+    pub(crate) fn end(&mut self) {
+        self.clip = ClipGesture::default();
+        self.line = None;
+    }
 }
 
 impl LineGesture {
@@ -476,6 +482,32 @@ mod tests {
         let read: f64 = pan.parse().unwrap_or_else(|_| panic!("the pan tip is the lane's value: {pan}"));
         let tr = app.session.active_sequence().unwrap().track(track).unwrap();
         assert!((read - timeline_automation::denorm(tr, filmcraft_project::mixer::LANE_PAN, 0.75)).abs() < 0.01, "the value at the position: {pan}");
+    }
+
+    /// One pass of `ctx` over `events` that applies no timeline edit: whether the preview still runs after it.
+    fn runs_after_a_pass(app: &mut FilmcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> bool {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| super::super::edits::apply(app, ui.ctx(), Vec::new()));
+        output.textures_delta.clear();
+        app.tl.preview.is_running()
+    }
+
+    #[test]
+    fn a_preview_does_not_outlive_its_press() {
+        let (mut app, seq) = demo();
+        let music = music(&seq);
+        let edit = ClipEdit::Trim { clip: fw_clip(music.id), edge: ClipEdge::Out, kind: TrimKind::Trim, delta: Tick(-TICKS_PER_SECOND), linked: false };
+        let ctx = egui::Context::default();
+        let at = egui::pos2(40.0, 40.0);
+        let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        app.tl.preview = update(&app, edit.clone());
+        // the pointer rests mid-drag: the framework reports nothing, the preview stays
+        assert!(runs_after_a_pass(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press]));
+        assert!(runs_after_a_pass(&mut app, &ctx, Vec::new()));
+        // the press is gone and no commit or cancel came with it
+        let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let _ = runs_after_a_pass(&mut app, &ctx, vec![release]);
+        assert!(!runs_after_a_pass(&mut app, &ctx, Vec::new()));
+        assert!(app.tl.preview.span(music.id).is_none());
     }
 
     #[test]

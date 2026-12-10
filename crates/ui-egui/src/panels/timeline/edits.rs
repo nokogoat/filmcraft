@@ -25,6 +25,11 @@ pub(crate) fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, edits: Vec<Time
     // gesture, the transitions from the preview just folded. The pass runs again, with no gesture edits, to draw them together.
     if edits.iter().any(|edit| matches!(edit, TimelineEdit::Clip(_) | TimelineEdit::Line { .. })) {
         ctx.request_discard("the timeline preview follows the gesture");
+    } else if app.tl.preview.is_running() && !ctx.input(|i| i.pointer.any_down()) {
+        // A gesture is a held press. One whose end never arrived would stay drawn over the project, and in a shared
+        // project on everyone else's Timeline too: with no button down it is over.
+        app.tl.preview.end();
+        ctx.request_repaint();
     }
     for edit in &edits {
         apply_one(app, ctx, edit);
