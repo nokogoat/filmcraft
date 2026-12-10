@@ -517,16 +517,18 @@ impl ct::TimelineModel for SequenceModel<'_> {
     fn allows(&self, edit: &ClipEdit) -> bool {
         let locked = |t: TrackId| self.seq.track(t).is_some_and(|t| t.locked);
         let home_locked = |c: ClipId| self.seq.find_item(c).is_some_and(|(t, _)| locked(t));
+        // live collaboration: a clip somebody else is working on stays as it is
+        let held = |c: &ClipId| self.app.session.collab_holder(*c).is_some();
         match edit {
             ClipEdit::Move { clips, track_delta, .. } => {
                 let ids: Vec<ClipId> = clips.iter().map(|c| ClipId(c.0)).collect();
                 let all = filmcraft_engine::commands::with_links(&self.app.session, &ids);
                 let dest_locked = |c: &ClipId| self.seq.find_item(*c).and_then(|(t, _)| shift_track(self.seq, t, *track_delta)).is_some_and(locked);
-                !all.iter().any(|c| home_locked(*c)) && !ids.iter().any(dest_locked)
+                !all.iter().any(|c| home_locked(*c)) && !ids.iter().any(dest_locked) && !all.iter().any(held)
             }
             ClipEdit::Trim { clip, linked, .. } => {
                 let ids = if *linked { filmcraft_engine::commands::with_links(&self.app.session, &[ClipId(clip.0)]) } else { vec![ClipId(clip.0)] };
-                !ids.iter().any(|c| home_locked(*c))
+                !ids.iter().any(|c| home_locked(*c)) && !ids.iter().any(held)
             }
             _ => true,
         }

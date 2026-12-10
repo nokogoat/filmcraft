@@ -31,6 +31,7 @@ filmcraft-media = { path = "crates/media" }
 filmcraft-codecs = { path = "crates/codecs" }
 filmcraft-project = { path = "crates/project" }
 filmcraft-edit = { path = "crates/edit" }
+filmcraft-collab = { path = "crates/collab" }
 filmcraft-interchange = { path = "crates/interchange" }
 filmcraft-text = { path = "crates/text" }
 filmcraft-captions = { path = "crates/captions" }

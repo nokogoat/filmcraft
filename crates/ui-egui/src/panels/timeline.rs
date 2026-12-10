@@ -26,6 +26,7 @@ mod empty;
 pub(super) mod lines;
 mod menus;
 pub(super) mod model;
+mod presence;
 mod preview;
 mod probe;
 mod toolbar;
@@ -50,6 +51,8 @@ pub struct TlState {
     pub thumbs: clips::ThumbWants,
     /// The live gesture preview.
     pub preview: preview::Preview,
+    /// Live collaboration: what the room was last told about this person.
+    pub presence: presence::Sent,
     /// The open Timeline menu.
     pub menus: menus::TimelineMenus,
     /// Last frame's rows, for the control channel's point queries.
@@ -239,6 +242,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(error) = &output.timecode_error {
         app.ui.status = craft::ui::runtime::env::Env::of(ui).words::<craft::timeline::ui::TimecodeWords>().message(error);
     }
+    presence::show(app, ui, rect, seq_id, seq);
     edits::apply(app, &ctx, output.edits);
     menus::show(app, ui, &response);
 }

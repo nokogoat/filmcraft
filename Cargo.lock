@@ -3820,6 +3820,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-collab"
+version = "0.21.1"
+dependencies = [
+ "filmcraft-project",
+ "filmcraft-time",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "filmcraft-color"
 version = "0.21.1"
 dependencies = [
@@ -3866,6 +3876,7 @@ dependencies = [
  "filmcraft-audio-dsp",
  "filmcraft-captions",
  "filmcraft-codecs",
+ "filmcraft-collab",
  "filmcraft-color",
  "filmcraft-dng",
  "filmcraft-edit",
@@ -4114,6 +4125,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "filmcraft-relay"
+version = "0.21.1"
+dependencies = [
+ "filmcraft-collab",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,268 @@
+//! `filmcraft-relay`: the room of a live collaboration (prototype).
+//!
+//! One process is one room and one document. The first person offers the project
+//! (`filmcraft --collab-host`), the others join it (`filmcraft --collab-join`). The relay puts
+//! their changes in one order, refuses a change that would break the project, and hands the
+//! current project to whoever joins. When the last person leaves, the room is empty again.
+//!
+//! It is also the room's media store: a connection whose first line is a `put` or a `get` carries
+//! one media file, so people who lack a file of the project fetch it from here.
+//!
+//! Usage: `filmcraft-relay [--port 9900] [--bind 127.0.0.1]`. `FILMCRAFT_COLLAB_KEY`, when set,
+//! is the key every person must present. The relay listens on this machine only unless `--bind`
+//! says otherwise: the connection is not encrypted.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use filmcraft_collab::{ClientMsg, Room, ServerMsg, To};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc::{Sender, channel};
+
+/// A line longer than this is not a message of ours (the largest is a whole project).
+const MAX_LINE: u64 = 256 << 20;
+
+/// The largest media file the store keeps.
+const MAX_MEDIA: u64 = 16 << 30;
+
+enum Event {
+    Open(u64, TcpStream),
+    Line(u64, String),
+    Closed(u64),
+}
+
+struct Conn {
+    out: TcpStream,
+    /// Its site once `hello` was accepted.
+    site: Option<u32>,
+}
+
+fn main() -> ExitCode {
+    let (mut port, mut bind) = (9900u16, "127.0.0.1".to_string());
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let parsed = match (a.as_str(), args.next()) {
+            ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
+            ("--bind", Some(v)) => {
+                bind = v;
+                true
+            }
+            _ => false,
+        };
+        if !parsed {
+            eprintln!("usage: filmcraft-relay [--port 9900] [--bind 127.0.0.1]   (key: FILMCRAFT_COLLAB_KEY)");
+            return ExitCode::from(2);
+        }
+    }
+    let key = std::env::var("FILMCRAFT_COLLAB_KEY").ok().filter(|k| !k.is_empty());
+    let listener = match TcpListener::bind((bind.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("filmcraft-relay: {bind}:{port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("filmcraft-relay: room open on {bind}:{port}{}", if key.is_some() { " (key required)" } else { " (no key)" });
+    let (tx, rx) = channel();
+    let store = Store { dir: std::env::temp_dir().join(format!("filmcraft-relay-{}", std::process::id())), key: key.clone() };
+    if let Err(e) = std::fs::create_dir_all(&store.dir) {
+        eprintln!("filmcraft-relay: {}: {e}", store.dir.display());
+        return ExitCode::FAILURE;
+    }
+    eprintln!("media files are kept in {} while the room is in use", store.dir.display());
+    let accepting = store.clone();
+    std::thread::spawn(move || accept(&listener, &tx, &accepting));
+
+    let mut room = Room::new(key.clone());
+    let mut conns: HashMap<u64, Conn> = HashMap::new();
+    for event in rx {
+        match event {
+            Event::Open(id, out) => {
+                conns.insert(id, Conn { out, site: None });
+            }
+            Event::Line(id, line) => on_line(&mut room, &mut conns, id, &line),
+            Event::Closed(id) => {
+                if let Some(site) = conns.remove(&id).and_then(|c| c.site) {
+                    let out = room.leave(site);
+                    route(&mut conns, out);
+                    eprintln!("site {site} left ({} here)", room.peers());
+                    if room.peers() == 0 {
+                        eprintln!("the room is empty: its document and media files are dropped");
+                        store.empty();
+                        room = Room::new(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
+    for (id, stream) in listener.incoming().flatten().enumerate() {
+        let id = id as u64;
+        let _ = stream.set_nodelay(true);
+        let Ok(mut out) = stream.try_clone() else { continue };
+        let (tx, store) = (tx.clone(), store.clone());
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut first = true;
+            loop {
+                let mut line = String::new();
+                match (&mut reader).take(MAX_LINE).read_line(&mut line) {
+                    Ok(n) if n > 0 && line.ends_with('\n') => {
+                        if first {
+                            first = false;
+                            // a connection that opens with a transfer is one file to or from the store, nothing else
+                            if let Ok(Transfer::Put { .. } | Transfer::Get { .. }) = serde_json::from_str(&line) {
+                                let answer = store.transfer(&line, &mut reader, &mut out);
+                                if let Err(why) = &answer {
+                                    eprintln!("media transfer refused: {why}");
+                                    let _ = writeln!(out, "{}", serde_json::json!({"ok": false, "why": why}));
+                                }
+                                return;
+                            }
+                            let Ok(room_out) = out.try_clone() else { return };
+                            if tx.send(Event::Open(id, room_out)).is_err() {
+                                return;
+                            }
+                        }
+                        if tx.send(Event::Line(id, line)).is_err() {
+                            return;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if !first {
+                let _ = tx.send(Event::Closed(id));
+            }
+        });
+    }
+}
+
+/// The first line of a connection that carries one media file.
+#[derive(serde::Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+enum Transfer {
+    /// `size` bytes follow the line: keep them under `key`.
+    Put { key: String, size: u64, room: Option<String> },
+    /// Answer with a line `{"ok":true,"size":n}` and the `n` bytes kept under `key`.
+    Get { key: String, room: Option<String> },
+}
+
+/// The media files of the room: one file per key in a folder of its own, emptied with the room.
+#[derive(Clone)]
+struct Store {
+    dir: PathBuf,
+    /// The room's key: a transfer must present it too.
+    key: Option<String>,
+}
+
+impl Store {
+    fn transfer(&self, line: &str, from: &mut BufReader<TcpStream>, out: &mut TcpStream) -> Result<(), String> {
+        let key = match serde_json::from_str(line).map_err(|e| e.to_string())? {
+            Transfer::Put { ref key, ref room, .. } | Transfer::Get { ref key, ref room }
+                if !filmcraft_collab::room::media_key_ok(key) || *room != self.key =>
+            {
+                return Err("wrong room key or media key".into());
+            }
+            Transfer::Put { key, size, .. } => {
+                if size > MAX_MEDIA {
+                    return Err(format!("{size} bytes is more than this relay keeps"));
+                }
+                let (part, file) = (self.dir.join(format!("{key}.part-{}", std::process::id())), self.dir.join(&key));
+                let mut to = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+                let got = std::io::copy(&mut from.take(size), &mut to).map_err(|e| e.to_string())?;
+                if got != size {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!("the file stopped at {got} of {size} bytes"));
+                }
+                std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
+                eprintln!("media {key}: {size} bytes kept");
+                return writeln!(out, "{}", serde_json::json!({"ok": true})).map_err(|e| e.to_string());
+            }
+            Transfer::Get { key, .. } => key,
+        };
+        let mut file = std::fs::File::open(self.dir.join(&key)).map_err(|_| format!("no media {key} here"))?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        writeln!(out, "{}", serde_json::json!({"ok": true, "size": size})).map_err(|e| e.to_string())?;
+        std::io::copy(&mut file, out).map_err(|e| e.to_string())?;
+        eprintln!("media {key}: {size} bytes sent");
+        Ok(())
+    }
+
+    fn empty(&self) {
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn on_line(room: &mut Room, conns: &mut HashMap<u64, Conn>, id: u64, line: &str) {
+    let Some(conn) = conns.get_mut(&id) else { return };
+    let refuse = |conn: &mut Conn, why: String| {
+        eprintln!("connection {id} refused: {why}");
+        send(&mut conn.out, &ServerMsg::Error { why });
+        let _ = conn.out.shutdown(Shutdown::Both);
+    };
+    let msg: ClientMsg = match serde_json::from_str(line) {
+        Ok(m) => m,
+        Err(e) => return refuse(conn, format!("unreadable message: {e}")),
+    };
+    let out = match conn.site {
+        Some(site) => {
+            let out = room.handle(site, msg);
+            for (_, m) in &out {
+                match m {
+                    ServerMsg::Op { seq, site, patch, .. } => {
+                        eprintln!("#{seq} site {site}: {} operation(s), {} bytes", patch.len(), line.len());
+                        // FILMCRAFT_RELAY_LOG=ops: the start of each change too, to see what an edit sends
+                        if std::env::var("FILMCRAFT_RELAY_LOG").is_ok_and(|v| v == "ops") {
+                            eprintln!("    {}", line.trim_end().chars().take(700).collect::<String>());
+                        }
+                    }
+                    ServerMsg::Reject { why, .. } => eprintln!("site {site}: change refused ({why})"),
+                    _ => {}
+                }
+            }
+            out
+        }
+        None => match room.join(msg) {
+            Ok((site, out)) => {
+                conn.site = Some(site);
+                eprintln!("site {site} joined ({} here, change #{})", room.peers(), room.seq());
+                out
+            }
+            Err(why) => return refuse(conn, why),
+        },
+    };
+    route(conns, out);
+}
+
+fn route(conns: &mut HashMap<u64, Conn>, out: Vec<(To, ServerMsg)>) {
+    for (to, msg) in out {
+        for conn in conns.values_mut() {
+            let wanted = match (to, conn.site) {
+                (_, None) => false,
+                (To::All, _) => true,
+                (To::One(site), Some(s)) => s == site,
+                (To::Others(site), Some(s)) => s != site,
+            };
+            if wanted {
+                send(&mut conn.out, &msg);
+            }
+        }
+    }
+}
+
+/// A connection that cannot be written to is closed by its reader thread.
+fn send(out: &mut TcpStream, msg: &ServerMsg) {
+    if let Ok(mut line) = serde_json::to_string(msg) {
+        line.push('\n');
+        let _ = out.write_all(line.as_bytes());
+    }
+}

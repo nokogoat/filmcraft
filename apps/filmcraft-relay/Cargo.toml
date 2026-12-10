@@ -1,0 +1,14 @@
+[package]
+name = "filmcraft-relay"
+description = "FilmCraft live collaboration relay (prototype): one room that orders a shared project's changes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+filmcraft-collab = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,120 @@
+//! Live collaboration: where the other people are in the Timeline (prototype).
+//!
+//! Each person tells the room, a few times a second at most, which sequence they have open, where
+//! their playhead (while it stands still) and pointer are, which clips they have selected and
+//! where a drag that runs would put its clips. None of it is part of the project or of undo. The others' is drawn over
+//! the lanes in a colour per person, and a clip somebody else holds (has selected) is dimmed:
+//! it cannot be selected or changed from here until they let go.
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
+use filmcraft_project::{ClipId, ItemId, Label, Sequence};
+use filmcraft_time::Tick;
+use serde_json::{Value, json};
+
+use crate::FilmcraftApp;
+use crate::panels::labels;
+
+/// The shortest time between two presence messages, in seconds.
+const EVERY: f64 = 0.04;
+
+/// What was last told to the room, and when.
+#[derive(Default)]
+pub struct Sent {
+    value: Option<Value>,
+    at: f64,
+}
+
+/// Tell the room where this person is, when it changed; draw where the others are.
+pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: ItemId, seq: &Sequence) {
+    let peers = app.session.collab_peers();
+    if !app.session.collab_live() || !app.tl.lays_out(Some(seq_id)) {
+        return;
+    }
+    let Some(axis) = app.tl.axis else { return };
+
+    let pointer = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)).and_then(|p| {
+        let row = app.tl.rows.iter().find(|r| r.visible.contains(p) && p.x >= r.lane_left)?;
+        Some(json!({"track": row.track.0, "time": axis.tick_at(p.x, row.lane_left).0}))
+    });
+    let selection: Vec<u64> = app.session.state.selection.iter().map(|c| c.0).collect();
+    let drag: Vec<Value> = if app.tl.preview.is_running() && app.tl.preview.is_of(Some(seq_id)) {
+        let spans = app.tl.preview.spans().into_iter();
+        spans.map(|(clip, start, duration, track)| json!({"clip": clip.0, "start": start.0, "duration": duration.0, "track": track.map(|t| t.0)})).collect()
+    } else {
+        Vec::new()
+    };
+    // While this person plays, their playhead is not sent: a line sweeping across the others'
+    // timelines reads as their own playback. It is shown again where playback stops.
+    let playhead = (!app.playback.playing).then(|| app.session.playhead().0);
+    let mine = json!({"seq": seq_id.0, "playhead": playhead, "selection": selection, "pointer": pointer, "drag": drag});
+    let now = ui.input(|i| i.time);
+    if app.tl.presence.value.as_ref() != Some(&mine) {
+        if now - app.tl.presence.at >= EVERY {
+            app.session.collab_presence(mine.clone());
+            app.tl.presence = Sent { value: Some(mine), at: now };
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(EVERY));
+        }
+    }
+
+    let rows = &app.tl.rows;
+    let Some(lanes) = rows.iter().map(|r| Rect::from_min_max(Pos2::new(r.lane_left, r.visible.top()), r.visible.max)).reduce(|a, b| a.union(b)) else { return };
+    let painter = ui.painter().with_clip_rect(lanes.intersect(rect));
+    let font = FontId::proportional(11.0);
+    let tag = |name: &str, color: Color32, at: Pos2| {
+        let text = painter.layout_no_wrap(name.to_string(), font.clone(), Color32::BLACK);
+        let back = Align2::LEFT_TOP.anchor_size(at, text.size() + egui::vec2(6.0, 2.0));
+        painter.rect_filled(back, 2.0, color);
+        painter.galley(back.min + egui::vec2(3.0, 1.0), text, Color32::BLACK);
+    };
+    // The rect of a span of a track's lane, when the track is shown.
+    let span = |track: u64, start: Tick, end: Tick| {
+        let row = rows.iter().find(|r| r.track.0 == track)?;
+        Some(Rect::from_x_y_ranges(axis.x_of(start, row.lane_left)..=axis.x_of(end, row.lane_left), row.rect.y_range()))
+    };
+    // the clips somebody else holds: dimmed, framed in their colour, with their name
+    for (clip, site, name) in app.session.collab_held() {
+        let Some(at) = seq.find_item(clip).and_then(|(track, item)| span(track.0, item.start, item.end())) else { continue };
+        painter.rect_filled(at, 2.0, Color32::from_black_alpha(120));
+        painter.rect_stroke(at.shrink(1.0), 2.0, Stroke::new(2.0, color(app, site)), StrokeKind::Inside);
+        tag(&name, color(app, site), at.min + egui::vec2(2.0, 2.0));
+    }
+    for (site, name, there) in &peers {
+        let Some(there) = there.as_ref().filter(|p| p["seq"].as_u64() == Some(seq_id.0)) else { continue };
+        let color = color(app, *site);
+        // where a drag of theirs would put its clips
+        for moved in there["drag"].as_array().into_iter().flatten() {
+            let (Some(clip), Some(start), Some(duration)) = (moved["clip"].as_u64(), moved["start"].as_i64(), moved["duration"].as_i64()) else { continue };
+            let track = moved["track"].as_u64().or_else(|| seq.find_item(ClipId(clip)).map(|(track, _)| track.0));
+            let Some(at) = track.and_then(|track| span(track, Tick(start), Tick(start.saturating_add(duration)))) else { continue };
+            painter.rect_filled(at, 2.0, color.gamma_multiply(0.35));
+            painter.rect_stroke(at.shrink(1.0), 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+        }
+        // their playhead
+        if let Some(t) = there["playhead"].as_i64() {
+            let x = axis.x_of(Tick(t), lanes.left());
+            painter.vline(x, lanes.y_range(), Stroke::new(2.0, color));
+            tag(name, color, Pos2::new(x, lanes.top()));
+        }
+        // their pointer
+        let pointer = &there["pointer"];
+        if let (Some(track), Some(t)) = (pointer["track"].as_u64(), pointer["time"].as_i64())
+            && let Some(row) = rows.iter().find(|r| r.track.0 == track)
+        {
+            // an arrow with its tip where their pointer is
+            let tip = Pos2::new(axis.x_of(Tick(t), row.lane_left), row.rect.center().y);
+            let arrow = [(0.0, 0.0), (0.0, 15.0), (4.0, 11.0), (11.0, 11.0)].map(|(x, y)| tip + egui::vec2(x, y));
+            painter.add(egui::Shape::convex_polygon(arrow.to_vec(), color, Stroke::new(1.0, Color32::BLACK)));
+            tag(name, color, tip + egui::vec2(10.0, 14.0));
+        }
+    }
+}
+
+/// A person's colour: the hue of one of the project's label colours, by site, bright enough to
+/// read over the lanes and under the black name.
+fn color(app: &FilmcraftApp, site: u32) -> Color32 {
+    let c = labels::rgba(&app.session.prefs.labels, Label::ALL[site as usize % Label::ALL.len()], None);
+    let mut hsva = egui::ecolor::Hsva::from_rgb([c.r, c.g, c.b]);
+    (hsva.s, hsva.v) = (hsva.s.clamp(0.45, 0.8), 1.0);
+    hsva.into()
+}

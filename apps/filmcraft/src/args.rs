@@ -20,6 +20,14 @@ Options:
   --no-recover       start without asking about unsaved changes
   --data-dir <dir>   folder for auto-save, crash recovery and logs
                      (also: FILMCRAFT_DATA_DIR)
+  --collab-host <addr>  share the opened project live through the relay at <addr>
+                     (host:port of a running filmcraft-relay; prototype)
+  --collab-join <addr>  open the project shared through the relay at <addr>
+                     instead of a file (also: FILMCRAFT_COLLAB_KEY, the
+                     relay's key when it has one)
+  --collab-name <name>  the name the others see (default: the user name)
+                     (FILMCRAFT_COLLAB_MEDIA=fetch: take every shared media
+                     file from the relay, for two instances on one machine)
   --graphics <mode>  start with this graphics mode and keep it: default,
                      dx12 (Windows), low-power (Linux),
                      software (Windows, Linux);
@@ -50,6 +58,18 @@ pub struct Launch {
     pub data_dir: Option<std::path::PathBuf>,
     /// `--graphics <mode>`: start with this graphics mode and keep it (see `graphics.rs`).
     pub graphics: Option<craft::gpu::startup::Mode>,
+    /// `--collab-host` / `--collab-join`: live collaboration through a relay.
+    pub collab: Option<Collab>,
+}
+
+/// Live collaboration asked for at launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collab {
+    /// The relay, `host:port`.
+    pub relay: String,
+    /// Offer the opened project to the room (otherwise: take the room's).
+    pub host: bool,
+    pub name: Option<String>,
 }
 
 /// Parse the arguments after the program name.
@@ -72,7 +92,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
         recover: None,
         data_dir: None,
         graphics: None,
+        collab: None,
     };
+    let mut collab_name = None;
     let (mut help, mut version) = (false, false);
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -97,6 +119,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
                 l.graphics = Some(graphics_mode(&name.to_string_lossy())?);
             }
             // everything after `--` is a file, whatever it looks like
+            "--collab-host" | "--collab-join" => {
+                let relay = args.next().ok_or_else(|| format!("{a} needs the relay's address (host:port)"))?.to_string_lossy().into_owned();
+                if l.collab.is_some() {
+                    return Err("--collab-host and --collab-join: give one, once".into());
+                }
+                l.collab = Some(Collab { relay, host: a == "--collab-host", name: None });
+            }
+            "--collab-name" => collab_name = Some(args.next().ok_or("--collab-name needs a name")?.to_string_lossy().into_owned()),
             "--" => l.files.extend(args.by_ref().map(|f| f.to_string_lossy().into_owned())),
             // macOS adds a process serial number when it launches an app bundle
             _ if a.starts_with("-psn_") => {}
@@ -109,6 +139,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
     }
     if version {
         return Ok(Cli::Version);
+    }
+    match (&mut l.collab, collab_name) {
+        (Some(c), name) => c.name = name,
+        (None, Some(_)) => return Err("--collab-name needs --collab-host or --collab-join".into()),
+        (None, None) => {}
     }
     Ok(Cli::Run(l))
 }
@@ -293,7 +328,8 @@ mod tests {
                 startup_flag: false,
                 recover: None,
                 data_dir: None,
-                graphics: None
+                graphics: None,
+                collab: None
             }
         );
         let l = launch(&["--control", "9886", "--empty", "--no-recover", "--data-dir", "/tmp/fc", "cut.fcproj", "a.mp4"]);
@@ -351,6 +387,16 @@ mod tests {
         assert_eq!(project_and_media(&[]), (None, vec![]));
         // nothing to resolve against: kept as given rather than dropped
         assert_eq!(absolute(""), "");
+    }
+
+    #[test]
+    fn collaboration_names_one_relay_and_one_role() {
+        let host = launch(&["--collab-host", "127.0.0.1:9900", "--collab-name", "Ana", "cut.fcproj"]).collab.unwrap();
+        assert_eq!((host.relay.as_str(), host.host, host.name.as_deref()), ("127.0.0.1:9900", true, Some("Ana")));
+        assert!(!launch(&["--collab-join", "127.0.0.1:9900"]).collab.unwrap().host);
+        assert!(parse_args(&["--collab-host"]).is_err(), "missing address");
+        assert!(parse_args(&["--collab-host", "a:1", "--collab-join", "a:1"]).is_err(), "both roles");
+        assert!(parse_args(&["--collab-name", "Ana"]).is_err(), "a name without a room");
     }
 
     #[test]

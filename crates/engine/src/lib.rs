@@ -14,6 +14,7 @@ pub mod aaf_omf;
 pub mod autosave;
 pub mod captions;
 pub mod clip_ops;
+pub mod collab;
 pub mod color;
 pub mod commands;
 pub mod demo;
@@ -573,6 +574,8 @@ pub struct Session {
     pub events: Vec<Event>,
     /// Commands executed (for macros/debugging): (id, params).
     pub journal: Vec<(String, Value)>,
+    /// Live collaboration with other people on this project (None = off).
+    pub collab: Option<collab::Collab>,
     /// Background jobs (exports, render previews…).
     pub jobs: Vec<Job>,
     /// Export job → the offline items it drew the slate for, filled when the export finishes
@@ -748,6 +751,7 @@ impl Session {
             services,
             events: Vec::new(),
             journal: Vec::new(),
+            collab: None,
             jobs: Vec::new(),
             export_offline: Default::default(),
             prefs: Default::default(),
@@ -868,6 +872,7 @@ impl Session {
     /// Apply worker notifications (call regularly, e.g. once per UI frame). Also applies the
     /// results of finished proxy / ingest jobs.
     pub fn poll_persistence(&mut self) {
+        self.collab_pump();
         proxies::poll(self);
         masks::poll(self);
         scene_detect::poll(self);
@@ -1029,6 +1034,8 @@ impl Session {
         {
             self.log.push(panels::Level::Error, id, e.to_string());
         }
+        // what this command changed goes to the room, what the others changed comes in
+        self.collab_pump();
         self.sync_persistence();
         // playback reads the newest snapshot (mixer moves, mutes… are heard while playing)
         self.previews.live.publish_project(self.project.clone());
@@ -1372,6 +1379,7 @@ impl Session {
     pub fn undo(&mut self) -> Option<String> {
         self.close_held_pass();
         let (label, prev, origin) = self.history.undo.pop()?;
+        let prev = collab::rebased(self, prev);
         self.history.merge_key = None;
         let cur = std::mem::replace(&mut self.project, prev);
         self.fix_import_media_after_history_change(origin.as_deref(), &cur);
@@ -1384,6 +1392,7 @@ impl Session {
     pub fn redo(&mut self) -> Option<String> {
         self.close_held_pass();
         let (label, next, origin) = self.history.redo.pop()?;
+        let next = collab::rebased(self, next);
         self.history.merge_key = None;
         let cur = std::mem::replace(&mut self.project, next);
         self.fix_import_media_after_history_change(origin.as_deref(), &cur);
@@ -1454,6 +1463,9 @@ impl Session {
     fn bump(&mut self) {
         self.revision += 1;
         self.events.push(Event::ProjectChanged { revision: self.revision });
+        if let Some(collab) = &mut self.collab {
+            collab.note(&self.project);
+        }
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {

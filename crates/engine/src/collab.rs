@@ -1,0 +1,495 @@
+//! Live collaboration: the session's side of [`filmcraft_collab`].
+//!
+//! The session stays what it is: commands edit `Session::project` and push whole-project undo
+//! snapshots. Collaboration watches the project from outside. After a command (and once per
+//! frame) [`Session::collab_pump`] compares the project with the one last shared, sends the
+//! difference to the room, and installs what the room sends back. Nothing here knows any command.
+//!
+//! Undo stays personal: a snapshot is brought up to date with the other people's changes before
+//! it is restored ([`rebased`]), so Undo takes back one's own step and nothing of anyone else's.
+
+use crate::{Event, Session};
+use filmcraft_collab::patch::apply;
+use filmcraft_collab::{Client, ClientMsg, MediaInfo, ServerMsg, doc};
+use filmcraft_project::{ClipId, ItemId, MediaRef, Project};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+
+/// The connection to the room, as the host made it: one JSON line per message each way.
+pub struct Link {
+    /// Send a line; `false` when the connection is gone.
+    pub send: Box<dyn FnMut(String) -> bool + Send>,
+    pub recv: Receiver<String>,
+    /// The host's file transfers with the room's media store (None: media is not shared).
+    pub media: Option<MediaLink>,
+}
+
+/// Media files travel outside the engine: it says which file to send or fetch, the host does it
+/// on its own threads and says how it went.
+pub struct MediaLink {
+    pub jobs: Sender<MediaJob>,
+    pub done: Receiver<MediaDone>,
+    /// Fetch every shared file from the store, even one that is at its path on this machine
+    /// (two instances on one machine stand for two machines).
+    pub always_fetch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaJob {
+    /// Put `file`, which the project names `path`, in the store.
+    Upload { path: String, file: String },
+    /// Fetch the file the project names `path` from the store.
+    Download { path: String, key: String, size: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaDone {
+    Uploaded {
+        path: String,
+        key: String,
+        size: u64,
+    },
+    /// The file is at `file` on this machine.
+    Downloaded {
+        path: String,
+        file: String,
+    },
+    Failed {
+        path: String,
+        why: String,
+    },
+}
+
+enum State {
+    /// `Hello` is sent. A host keeps the document it offered: what the room starts from.
+    Joining {
+        offered: Option<Value>,
+    },
+    Live(Client),
+}
+
+pub struct Collab {
+    link: Link,
+    state: State,
+    name: String,
+    /// The `document_epoch` collaboration belongs to: opening another project ends it.
+    epoch: u64,
+    /// The project last compared with the shared document (held, so its address stays its own).
+    seen: Arc<Project>,
+    /// For each project that has been the session's: how many of the others' changes it contains.
+    tags: HashMap<usize, usize>,
+    peers: BTreeMap<u32, String>,
+    presence: BTreeMap<u32, Value>,
+    /// The clips each person holds (this one's included): nobody else may change them.
+    held: BTreeMap<u32, BTreeSet<u64>>,
+    /// The clips this session last asked the room to hold: its selection.
+    asked: Vec<u64>,
+    /// The media files in the room's store, by the path the project names them by.
+    media: BTreeMap<String, MediaInfo>,
+    /// Paths with a transfer asked for (or failed, or sent from here): not asked again.
+    media_busy: BTreeSet<String>,
+    /// The project the media files were last looked over for; `None` asks for a new look.
+    media_seen: Option<Arc<Project>>,
+    /// Paths that came in with the others' changes: whoever brought a file in sends it, nobody
+    /// else does, even with the same file at the same path.
+    media_foreign: BTreeSet<String>,
+}
+
+fn address(p: &Arc<Project>) -> usize {
+    Arc::as_ptr(p) as usize
+}
+
+impl Collab {
+    fn send(&mut self, msg: &ClientMsg) -> Result<(), String> {
+        let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        if (self.link.send)(line) { Ok(()) } else { Err("the connection to the room was lost".into()) }
+    }
+
+    /// A project became the session's (called from `Session::bump`).
+    pub(crate) fn note(&mut self, project: &Arc<Project>) {
+        if let State::Live(client) = &self.state {
+            self.tags.insert(address(project), client.foreign_len());
+        }
+    }
+
+    fn pump(&mut self, s: &mut Session) -> Result<(), String> {
+        if matches!(self.state, State::Live(_)) && s.document_epoch != self.epoch {
+            return Err("another project was opened".into());
+        }
+        if !Arc::ptr_eq(&self.seen, &s.project)
+            && let State::Live(client) = &mut self.state
+        {
+            let local = client.local(&doc::to_doc(&s.project)?);
+            self.seen = s.project.clone();
+            self.tags.insert(address(&s.project), client.foreign_len());
+            if let Some(msg) = &local.msg {
+                self.send(msg)?;
+            }
+            if local.normalized {
+                self.install(s)?;
+            }
+        }
+        loop {
+            let line = match self.link.recv.try_recv() {
+                Ok(line) => line,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err("the connection to the room was lost".into()),
+            };
+            let msg = serde_json::from_str(&line).map_err(|e| format!("unreadable message from the room: {e}"))?;
+            self.receive(s, msg)?;
+        }
+        self.sync_holds(s)?;
+        self.sync_media(s)?;
+        if self.tags.len() > 4096 {
+            let live: std::collections::HashSet<usize> =
+                s.history.undo.iter().chain(&s.history.redo).map(|(_, p, _)| address(p)).chain([address(&s.project)]).collect();
+            self.tags.retain(|at, _| live.contains(at));
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, s: &mut Session, msg: ServerMsg) -> Result<(), String> {
+        match msg {
+            ServerMsg::Welcome { site, seq, doc: shared, peers, held, media } => {
+                let State::Joining { offered } = &mut self.state else { return Ok(()) };
+                let base = doc::site_base(site);
+                let shared = match offered.take() {
+                    // hosting: the room starts from what we offered; edits made since go out next
+                    Some(offered) => {
+                        let p = Arc::make_mut(&mut s.project);
+                        p.next_id = p.next_id.max(base);
+                        offered
+                    }
+                    None => {
+                        let shared = shared.ok_or("the room sent no document")?;
+                        let mut project = doc::from_doc(&shared)?;
+                        project.next_id = base;
+                        crate::commands::install_project(s, project, None, false);
+                        if let Some(seq) = s.state.active_sequence {
+                            s.events.push(Event::OpenSequence(seq));
+                        }
+                        self.epoch = s.document_epoch;
+                        self.seen = s.project.clone();
+                        self.media_foreign = s.project.items.values().filter_map(|i| i.as_media()).filter_map(|m| file_path(&m.media)).cloned().collect();
+                        shared
+                    }
+                };
+                // every snapshot taken so far predates all of the others' changes
+                self.tags = s.history.undo.iter().chain(&s.history.redo).map(|(_, p, _)| (address(p), 0)).collect();
+                self.tags.insert(address(&self.seen), 0);
+                self.peers = peers.into_iter().map(|p| (p.site, p.name)).collect();
+                self.held = held.into_iter().map(|(site, ids)| (site, ids.into_iter().collect())).collect();
+                self.media = media.into_iter().map(|m| (m.path.clone(), m)).collect();
+                self.media_seen = None;
+                self.state = State::Live(Client::new(site, shared, seq));
+                s.toast(format!("Live collaboration: connected as {} ({} other people here)", self.name, self.peers.len()));
+            }
+            ServerMsg::Op { .. } | ServerMsg::Reject { .. } => {
+                let State::Live(client) = &mut self.state else { return Ok(()) };
+                let r = client.remote(&msg)?;
+                if let Some(why) = r.rejected {
+                    s.events.push(Event::Toast { message: format!("Someone else's change came first: yours was not applied ({why})"), error: true });
+                }
+                if r.changed {
+                    self.install(s)?;
+                }
+            }
+            ServerMsg::Peer { site, name, joined } => {
+                s.toast(if joined { format!("{name} joined") } else { format!("{name} left") });
+                if joined {
+                    self.peers.insert(site, name);
+                } else {
+                    self.peers.remove(&site);
+                    self.presence.remove(&site);
+                }
+            }
+            ServerMsg::Presence { site, data } => {
+                self.presence.insert(site, data);
+            }
+            ServerMsg::Held { site, ids } => {
+                if ids.is_empty() {
+                    self.held.remove(&site);
+                } else {
+                    self.held.insert(site, ids.into_iter().collect());
+                }
+            }
+            ServerMsg::Media { path, key, size } => {
+                self.media.entry(path.clone()).or_insert(MediaInfo { path, key, size });
+                self.media_seen = None;
+            }
+            ServerMsg::Error { why } => return Err(why),
+        }
+        Ok(())
+    }
+
+    /// The clips somebody else holds, each with who.
+    fn held_by_others(&self) -> BTreeMap<u64, u32> {
+        let State::Live(client) = &self.state else { return BTreeMap::new() };
+        self.held.iter().filter(|(site, _)| **site != client.site).flat_map(|(site, ids)| ids.iter().map(|id| (*id, *site))).collect()
+    }
+
+    /// Holding follows the selection: what this person selects is theirs until they select
+    /// something else, and what somebody else holds cannot be selected here.
+    fn sync_holds(&mut self, s: &mut Session) -> Result<(), String> {
+        if !matches!(self.state, State::Live(_)) {
+            return Ok(());
+        }
+        let others = self.held_by_others();
+        if let Some(site) = s.state.selection.iter().find_map(|c| others.get(&c.0)) {
+            let who = self.peers.get(site).cloned().unwrap_or_else(|| "Someone else".into());
+            s.state.selection.retain(|c| !others.contains_key(&c.0));
+            s.toast(format!("{who} is working on that clip"));
+        }
+        let mut mine: Vec<u64> = s.state.selection.iter().map(|c| c.0).collect();
+        mine.sort_unstable();
+        mine.dedup();
+        if mine != self.asked {
+            self.send(&ClientMsg::Hold { ids: mine.clone() })?;
+            self.asked = mine;
+        }
+        Ok(())
+    }
+
+    /// Media files: hand the host what to send to the room's store and what to fetch from it, and
+    /// take in what it finished.
+    fn sync_media(&mut self, s: &mut Session) -> Result<(), String> {
+        if !matches!(self.state, State::Live(_)) {
+            return Ok(());
+        }
+        let mut finished = Vec::new();
+        let Some(link) = &self.link.media else { return Ok(()) };
+        while let Ok(done) = link.done.try_recv() {
+            finished.push(done);
+        }
+        for done in finished {
+            match done {
+                // announced once the store has it: the others fetch only what is there
+                MediaDone::Uploaded { path, key, size } => self.send(&ClientMsg::Media { path, key, size })?,
+                MediaDone::Downloaded { path, file } => {
+                    s.media.set_local(&path, file);
+                    let items: Vec<ItemId> =
+                        s.project.items.values().filter(|i| i.as_media().is_some_and(|m| file_path(&m.media) == Some(&path))).map(|i| i.id).collect();
+                    items.into_iter().for_each(|id| s.media.remove(id));
+                    crate::relink::refresh(s);
+                    s.bump_view();
+                }
+                MediaDone::Failed { path, why } => {
+                    let message = format!("Shared media {path}: {why}");
+                    s.log.push(crate::panels::Level::Error, "collab", message.clone());
+                    s.events.push(Event::Toast { message, error: true });
+                }
+            }
+        }
+        if self.media_seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &s.project)) {
+            return Ok(());
+        }
+        self.media_seen = Some(s.project.clone());
+        let Some(link) = &self.link.media else { return Ok(()) };
+        let paths: BTreeSet<&String> = s.project.items.values().filter_map(|i| i.as_media()).filter_map(|m| file_path(&m.media)).collect();
+        for path in paths {
+            if self.media_busy.contains(path) {
+                continue;
+            }
+            let here = s.media.follow(path).ok().filter(|file| s.services.file_size(file).is_ok());
+            let job = match (self.media.get(path), here) {
+                // in the store and (as far as this machine goes) not here
+                (Some(info), here) if here.is_none() || (link.always_fetch && !s.media.has_local(path)) => {
+                    MediaJob::Download { path: path.clone(), key: info.key.clone(), size: info.size }
+                }
+                (Some(info), Some(file)) => {
+                    // A file is at that path here. The same one? If it is, there is nothing to do;
+                    // if not, the shared one is fetched and shown in its place.
+                    let same = crate::relink::identity_of(&*s.services, &file).is_ok_and(|i| format!("{:x}-{:016x}", i.size, i.fingerprint) == info.key);
+                    if same {
+                        self.media_busy.insert(path.clone());
+                        continue;
+                    }
+                    MediaJob::Download { path: path.clone(), key: info.key.clone(), size: info.size }
+                }
+                (None, Some(file)) if !self.media_foreign.contains(path) => MediaJob::Upload { path: path.clone(), file },
+                _ => continue,
+            };
+            self.media_busy.insert(path.clone());
+            if link.jobs.send(job).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the shared document (with our unconfirmed changes on top) the session's project.
+    /// Not an undo step: it is not this person's edit.
+    fn install(&mut self, s: &mut Session) -> Result<(), String> {
+        let State::Live(client) = &mut self.state else { return Ok(()) };
+        let sound = doc::check(&s.project).is_ok();
+        let fits = |c: &Client| doc::from_doc(c.visible()).ok().filter(|p| c.pending() == 0 || !sound || doc::check(p).is_ok());
+        let mut project = match fits(client) {
+            Some(p) => p,
+            // our unconfirmed changes no longer fit what the others did: the room will refuse them too
+            None if client.pending() > 0 => {
+                client.abandon_pending();
+                s.events.push(Event::Toast { message: "Someone else's change came first: yours was not applied".into(), error: true });
+                doc::from_doc(client.visible())?
+            }
+            None => return Err("the shared document can no longer be read".into()),
+        };
+        project.next_id = s.project.next_id;
+        project.saved_media_paths = s.project.saved_media_paths.clone();
+        // Media the others brought in: paths from elsewhere are followed like a document's, and
+        // what they removed leaves the pool.
+        let added = project.items.iter().filter(|(id, _)| !s.project.items.contains_key(id)).filter_map(|(_, i)| i.as_media());
+        let paths: Vec<String> = added
+            .flat_map(|m| [Some(&m.media), m.proxy.as_ref()])
+            .filter_map(|r| match r {
+                Some(MediaRef::File { path }) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let gone: Vec<_> = s.project.items.keys().filter(|id| !project.items.contains_key(id)).copied().collect();
+        let media_changed = !paths.is_empty() || !gone.is_empty();
+        self.media_foreign.extend(paths.iter().cloned());
+        s.media.add_stored_paths(paths, None);
+        gone.into_iter().for_each(|id| s.media.remove(id));
+        s.project = Arc::new(project);
+        if media_changed {
+            crate::relink::refresh(s);
+        }
+        s.fix_state();
+        s.bump();
+        self.seen = s.project.clone();
+        self.tags.insert(address(&s.project), client.foreign_len());
+        s.sync_persistence();
+        s.previews.live.publish_project(s.project.clone());
+        Ok(())
+    }
+}
+
+/// `snapshot`, an undo or redo state about to be restored, with every change the other people
+/// made since it was taken; ids keep counting from where the session is, so none is handed out twice.
+pub(crate) fn rebased(s: &Session, snapshot: Arc<Project>) -> Arc<Project> {
+    let Some(Collab { state: State::Live(client), tags, .. }) = &s.collab else { return snapshot };
+    // a snapshot we know nothing about is restored as it is
+    let missed = client.foreign_since(tags.get(&address(&snapshot)).copied().unwrap_or(usize::MAX));
+    let mut out = snapshot.clone();
+    if !missed.is_empty()
+        && let Ok(mut shared) = doc::to_doc(&snapshot)
+    {
+        missed.iter().for_each(|patch| {
+            apply(&mut shared, patch);
+        });
+        if let Ok(project) = doc::from_doc(&shared) {
+            out = Arc::new(project);
+        }
+    }
+    if out.next_id < s.project.next_id {
+        Arc::make_mut(&mut out).next_id = s.project.next_id;
+    }
+    out
+}
+
+fn file_path(media: &MediaRef) -> Option<&String> {
+    match media {
+        MediaRef::File { path } => Some(path),
+        _ => None,
+    }
+}
+
+/// `collab.status`.
+pub(crate) fn status(s: &Session) -> Value {
+    let Some(c) = &s.collab else { return json!({"state": "off"}) };
+    let peers: Vec<Value> = c.peers.iter().map(|(site, name)| json!({"site": site, "name": name, "presence": c.presence.get(site)})).collect();
+    match &c.state {
+        State::Joining { .. } => json!({"state": "joining", "name": c.name}),
+        State::Live(client) => {
+            let held: BTreeMap<String, &BTreeSet<u64>> = c.held.iter().map(|(site, ids)| (site.to_string(), ids)).collect();
+            let media: Vec<Value> = c.media.values().map(|m| json!({"path": m.path, "key": m.key, "size": m.size, "local": s.media.local(&m.path)})).collect();
+            json!({"state": "live", "name": c.name, "site": client.site, "seq": client.seq, "pending": client.pending(), "peers": peers, "held": held, "media": media})
+        }
+    }
+}
+
+impl Session {
+    /// Start collaborating over `link`: `host` offers the open project to an empty room, otherwise
+    /// the room's document replaces the open project once the room answers.
+    pub fn collab_start(&mut self, link: Link, name: &str, key: Option<String>, host: bool) -> Result<(), String> {
+        let offered = match host {
+            true if self.project.max_id() >= doc::site_base(1) => return Err("this project's ids are too large to share".into()),
+            true => Some(doc::to_doc(&self.project)?),
+            false => None,
+        };
+        let mut collab = Collab {
+            link,
+            state: State::Joining { offered: offered.clone() },
+            name: name.to_string(),
+            epoch: self.document_epoch,
+            seen: self.project.clone(),
+            tags: HashMap::new(),
+            peers: BTreeMap::new(),
+            presence: BTreeMap::new(),
+            held: BTreeMap::new(),
+            asked: Vec::new(),
+            media: BTreeMap::new(),
+            media_busy: BTreeSet::new(),
+            media_seen: None,
+            media_foreign: BTreeSet::new(),
+        };
+        collab.send(&ClientMsg::Hello { name: name.to_string(), key, doc: offered })?;
+        self.collab = Some(collab);
+        Ok(())
+    }
+
+    /// Collaboration is on and the room has answered.
+    pub fn collab_live(&self) -> bool {
+        matches!(&self.collab, Some(Collab { state: State::Live(_), .. }))
+    }
+
+    /// The other people in the room: site, name and what they last said about where they are.
+    pub fn collab_peers(&self) -> Vec<(u32, String, Option<Value>)> {
+        let Some(c) = &self.collab else { return Vec::new() };
+        c.peers.iter().map(|(site, name)| (*site, name.clone(), c.presence.get(site).cloned())).collect()
+    }
+
+    /// Who else holds `clip` (their site), if anyone: it cannot be changed from here.
+    pub fn collab_holder(&self, clip: ClipId) -> Option<u32> {
+        self.collab.as_ref().and_then(|c| c.held_by_others().get(&clip.0).copied())
+    }
+
+    /// The clips other people hold: clip, their site, their name.
+    pub fn collab_held(&self) -> Vec<(ClipId, u32, String)> {
+        let Some(c) = &self.collab else { return Vec::new() };
+        c.held_by_others().into_iter().map(|(clip, site)| (ClipId(clip), site, c.peers.get(&site).cloned().unwrap_or_default())).collect()
+    }
+
+    pub fn collab_stop(&mut self) {
+        self.collab = None;
+    }
+
+    /// Tell the others where this person is (playhead, selection, pointer). Not part of the project.
+    pub fn collab_presence(&mut self, data: Value) {
+        if let Some(c) = &mut self.collab
+            && matches!(c.state, State::Live(_))
+            && c.send(&ClientMsg::Presence { data }).is_err()
+        {
+            // the next pump reports the lost connection
+        }
+    }
+
+    /// Send what changed here, apply what changed elsewhere. Called after every command and once
+    /// per frame; cheap when nothing happened.
+    pub fn collab_pump(&mut self) {
+        if self.exec_depth != 0 {
+            return;
+        }
+        let Some(mut collab) = self.collab.take() else { return };
+        match collab.pump(self) {
+            Ok(()) => self.collab = Some(collab),
+            Err(why) => {
+                let message = format!("Live collaboration stopped: {why}");
+                self.log.push(crate::panels::Level::Error, "collab", message.clone());
+                self.events.push(Event::Toast { message, error: true });
+            }
+        }
+    }
+}

@@ -133,6 +133,13 @@ impl Preview {
         self.clip.spans.get(&clip).copied()
     }
 
+    /// Every clip the running gesture moves or resizes, by id: its previewed start, duration and track.
+    pub(crate) fn spans(&self) -> Vec<(ClipId, Tick, Tick, Option<TrackId>)> {
+        let mut spans: Vec<_> = self.clip.spans.iter().map(|(clip, (start, duration, track))| (*clip, *start, *duration, *track)).collect();
+        spans.sort_by_key(|(clip, ..)| clip.0);
+        spans
+    }
+
     /// Where the running move carries a transition: start, end and track.
     pub(crate) fn transition(&self, id: TransitionId) -> Option<(Tick, Tick, TrackId)> {
         self.clip.transitions.get(&id).copied()

@@ -31,6 +31,7 @@ mod audio_in;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
+mod collab_net;
 mod control_server;
 #[cfg(target_os = "linux")]
 mod dev_icon;
@@ -473,7 +474,7 @@ struct SessionNotice {
 /// Creates the app once eframe has its window and graphics device; sets `created` when it runs,
 /// and confirms the graphics mode once two frames have painted.
 fn app_creator(launch: Launch, graphics: Arc<Mutex<Start>>, created: Arc<AtomicBool>, session_notice: Option<SessionNotice>) -> eframe::AppCreator<'static> {
-    let Launch { control, control_input_only, files, demo, startup_flag, recover, data_dir, graphics: _ } = launch;
+    let Launch { control, control_input_only, files, demo, startup_flag, recover, data_dir, graphics: _, collab } = launch;
     Box::new(move |cc| {
         let wake = cc.egui_ctx.clone();
         let (files_service, panels): (craft::dialogs::service::FileService, craft::dialogs::service::FilePanels) =
@@ -626,11 +627,25 @@ fn app_creator(launch: Launch, graphics: Arc<Mutex<Start>>, created: Arc<AtomicB
             }
         }
         app.agents = agents(control_port, data_dir.clone().or_else(default_data_dir), &cc.egui_ctx);
+        // Live collaboration (prototype): the project is open by now, so a host has one to offer.
+        if let Some(collab) = &collab
+            && let Err(why) = collab_net::start(&mut app.session, collab, &cc.egui_ctx, collab_cache(data_dir.as_deref()))
+        {
+            let message = format!("Live collaboration could not start: {why}");
+            log::error!("{message}");
+            app.session.events.push(filmcraft_engine::Event::Toast { message, error: true });
+        }
         Ok(Box::new(app))
     })
 }
 
 /// Agents in the open window: while agents may use FilmCraft (Settings ▸ AI Integrations; with the
+/// Where media files fetched from a collaboration room are kept: in the data folder, or with the
+/// temporary files when there is none.
+fn collab_cache(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    data_dir.map(std::path::Path::to_path_buf).or_else(default_data_dir).unwrap_or_else(std::env::temp_dir).join("collab-media")
+}
+
 /// suite's `AI-MCP` flag the ArtCraft Launcher's switch, Settings › AI agents), the agent link serves the control channel for `filmcraft-cli mcp` and publishes
 /// `agent-connection.json` in the data folder (`filmcraft_ui_egui::agents`). `--control` manages its
 /// own server for the whole run instead. A Nightly build is not the app the launcher's switch names,

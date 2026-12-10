@@ -136,6 +136,9 @@ pub struct MediaPool {
     /// Media and proxy paths that came from a document, with that document's path (see
     /// [`Self::follow`]).
     stored: RwLock<HashMap<String, Option<PathBuf>>>,
+    /// Live collaboration: project paths whose file was fetched from the room's store, and where
+    /// it is on this machine. The project keeps the path everyone shares.
+    local: RwLock<HashMap<String, String>>,
     picture_content: Mutex<PictureContent>,
 }
 
@@ -150,6 +153,7 @@ impl Default for MediaPool {
             failures: Arc::default(),
             openers: RwLock::new(filmcraft_codecs::openers()),
             stored: RwLock::default(),
+            local: RwLock::default(),
             picture_content: Mutex::default(),
         }
     }
@@ -406,10 +410,27 @@ impl MediaPool {
         if cfg!(target_arch = "wasm32") {
             return Ok(path.to_string());
         }
+        if let Some(file) = self.local(path) {
+            return Ok(file);
+        }
         match self.stored.read().unwrap_or_else(PoisonError::into_inner).get(path) {
             Some(document) => crate::doc_path::resolve(path, document.as_deref()),
             None => Ok(path.to_string()),
         }
+    }
+
+    /// Open `file` wherever the project names `path` (a shared media file fetched to this machine).
+    pub fn set_local(&self, path: &str, file: String) {
+        self.local.write().unwrap_or_else(PoisonError::into_inner).insert(path.to_string(), file);
+    }
+
+    /// The file [`Self::set_local`] gave `path`.
+    pub fn local(&self, path: &str) -> Option<String> {
+        self.local.read().unwrap_or_else(PoisonError::into_inner).get(path).cloned()
+    }
+
+    pub fn has_local(&self, path: &str) -> bool {
+        self.local(path).is_some()
     }
 
     /// [`Self::follow`] as a media error (a refused path is a missing file).

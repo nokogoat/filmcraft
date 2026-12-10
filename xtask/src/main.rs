@@ -52,6 +52,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("audio-dsp", 1),
     ("text", 1),
     ("edit", 2),
+    ("collab", 2),
     ("codecs", 2),
     ("keyframe", 2),
     ("effects", 2),
@@ -75,6 +76,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("filmcraft", 6),
     ("cli", 6),
     ("web", 6),
+    ("relay", 6),
 ];
 
 /// L0 crates that are not codecs/containers (no `bitstream`-only restriction).
