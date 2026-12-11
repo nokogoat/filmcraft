@@ -189,6 +189,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("help.discord", "Join the ArtCraft Discord…", ["Help"], None),
     uic!("help.website", "ArtCraft Website", ["Help"], None),
     uic!("help.appPage", "FilmCraft on getartcraft.com", ["Help"], None),
+    uic!("file.shareProject", "Share Project…", ["File"], None),
+    uic!("file.joinProject", "Join a Project…", ["File"], None),
     uic!("help.github", "FilmCraft on GitHub", ["Help"], None),
     uic!("help.reportIssue", "Report an Issue…", ["Help"], None),
     uic!("help.revealLogFiles", "Reveal Log Files…", ["Help"], None),
@@ -619,7 +621,8 @@ fn route_script_transport(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str,
 /// (which makes the empty project a project), the recent and recovered projects, and the app's settings, appearance,
 /// shortcuts, queries and help. Every other command acts on a project.
 pub(crate) fn runs_without_project(id: &str) -> bool {
-    const FILE: [&str; 18] = [
+    const FILE: [&str; 19] = [
+        "file.joinProject",
         "file.newProject",
         "file.newProjectFromTemplate",
         "file.templates",
@@ -1185,6 +1188,8 @@ fn route_command(
             app.ui.status = tlf!("Opened {url}", url);
             return Ok(json!({"url": url}));
         }
+        crate::panels::collab_share::SHARE => return crate::panels::collab_share::share(app, ctx, &params),
+        crate::panels::collab_share::JOIN => return crate::panels::collab_share::join(app, ctx, &params),
         "help.shortcuts" | "app.keyboardShortcuts" => return crate::panels::shortcuts::open(app, ctx),
         // File ▸ Export ▸ AAF… / OMF… open their settings dialogs; with a path they export directly.
         "file.exportAaf" | "file.exportOmf" if menu && params.get("path").is_none() => {

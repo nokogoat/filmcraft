@@ -28,6 +28,10 @@ class InstallTests(unittest.TestCase):
         shutil.copyfile(
             HERE / f"{APP_ID}.desktop", self.share / "applications" / f"{APP_ID}.desktop"
         )
+        shutil.copyfile(
+            HERE / f"{APP_ID}.invitation.desktop",
+            self.share / "applications" / f"{APP_ID}.invitation.desktop",
+        )
         for name in ("filmcraft", "filmcraft-cli"):
             (self.bundle / "bin" / name).write_text(
                 '#!/bin/sh\nprintf \'%s\\n\' "$0" "$@" > "$(dirname "$0")/launched"\n'
@@ -64,8 +68,16 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(other.read_text(), "unrelated\n")
         desktop = prefix / "share/applications" / f"{APP_ID}.desktop"
         self.assertIn(f'Exec="{prefix}/bin/filmcraft" %F\n', desktop.read_text())
+        # An invitation link opens in the installed program, as the link itself, from an entry
+        # the application menu does not show twice.
+        invitation = prefix / "share/applications" / f"{APP_ID}.invitation.desktop"
+        text = invitation.read_text()
+        self.assertIn(f'Exec="{prefix}/bin/filmcraft" %u\n', text)
+        self.assertIn("MimeType=x-scheme-handler/filmcraft;\n", text)
+        self.assertIn("NoDisplay=true\n", text)
         if shutil.which("desktop-file-validate"):
             subprocess.run(["desktop-file-validate", str(desktop)], check=True)
+            subprocess.run(["desktop-file-validate", str(invitation)], check=True)
 
     @unittest.skipUnless(shutil.which("gio"), "gio is needed to exercise the desktop launcher")
     def test_desktop_launch_escapes_paths_and_preserves_file_arguments(self):

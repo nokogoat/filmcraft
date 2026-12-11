@@ -98,6 +98,32 @@ pub struct HostHooks {
     pub clipboard_media: Option<Box<dyn FnMut() -> Option<ClipboardMedia>>>,
     /// Plain text for native menu Paste; web/keyboard hosts can supply Event::Paste directly.
     pub clipboard_text: Option<Box<dyn FnMut() -> Option<String>>>,
+    /// Live collaboration over the network (File ▸ Share Project…, File ▸ Join a Project…).
+    /// Without it (the web) neither command can run.
+    pub collab: Option<CollabHost>,
+}
+
+/// What a host program gives [`HostHooks::collab`].
+pub struct CollabHost {
+    /// The address a room opened on this computer has for the others (`192.168.1.20:9900`).
+    pub local_room: Box<dyn Fn() -> String>,
+    /// A new room key.
+    pub new_key: Box<dyn Fn() -> String>,
+    /// Go into the room: offer the session's project to it, or take the room's.
+    pub connect: Box<dyn FnMut(&mut filmcraft_engine::Session, &egui::Context, &CollabRequest) -> Result<(), String>>,
+}
+
+/// A room to share the project in, or to join.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollabRequest {
+    /// The room, `host:port`.
+    pub relay: String,
+    /// The room's key, when it has one.
+    pub key: Option<String>,
+    /// The name the others see.
+    pub name: String,
+    /// Offer this project to the room (share); otherwise take the room's (join).
+    pub host: bool,
 }
 
 /// What [`HostHooks::clipboard_media`] found on the system clipboard.

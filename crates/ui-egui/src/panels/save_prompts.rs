@@ -25,6 +25,13 @@ pub(crate) enum After {
     Revert,
     /// Start the project a Home card's command starts: `file.newProject` or `file.openDemoProject`.
     Start(&'static str),
+    /// Join the shared project an invitation names (File ▸ Join a Project…).
+    Join {
+        /// The invitation.
+        invitation: String,
+        /// The name the others see.
+        name: String,
+    },
 }
 
 /// The decision and its pending operation.
@@ -42,7 +49,7 @@ fn scope_of(after: &After) -> CloseScope {
     match after {
         After::Quit => CloseScope::Quit,
         After::Revert => CloseScope::Revert,
-        After::Close | After::Open { .. } | After::Start(_) => CloseScope::Close,
+        After::Close | After::Open { .. } | After::Start(_) | After::Join { .. } => CloseScope::Close,
     }
 }
 
@@ -63,6 +70,7 @@ fn open(app: &mut FilmcraftApp, ctx: &egui::Context, after: After, guard: CloseG
         After::Open { .. } => "openProject",
         After::Revert => "revert",
         After::Start(command) => command.trim_start_matches("file."),
+        After::Join { .. } => "joinProject",
     };
     let mut dialog = UnsavedChangesDialog::new(scope, &name).automation_key(key);
     if scope != CloseScope::Revert {
@@ -119,6 +127,15 @@ pub(crate) fn ask_before_open(app: &mut FilmcraftApp, ctx: &egui::Context, path:
     Some(Ok(json!({"dialog": "openProject"})))
 }
 
+/// Asks before the project of a room replaces a dirty one, or returns `None` when it is clean.
+pub(crate) fn ask_before_join(app: &mut FilmcraftApp, ctx: &egui::Context, invitation: &str, name: &str) -> Option<Result<Value, String>> {
+    if !app.session.is_dirty() {
+        return None;
+    }
+    ask(app, ctx, After::Join { invitation: invitation.into(), name: name.into() });
+    Some(Ok(json!({"dialog": "joinProject"})))
+}
+
 /// Asks before a Home card's `command` starts a project in place of a dirty one, or returns `None` when it is clean.
 pub(crate) fn ask_before_start(app: &mut FilmcraftApp, ctx: &egui::Context, command: &'static str) -> Option<Result<Value, String>> {
     if !app.session.is_dirty() {
@@ -166,6 +183,13 @@ fn finish(app: &mut FilmcraftApp, ctx: &egui::Context, after: After, discard: bo
         After::Open { path, .. } => app.session.execute("file.open", json!({"path": path, "force": discard})),
         After::Revert => return,
         After::Start(command) => app.session.execute(command, json!({"force": discard})),
+        // The answer was Save or Don't Save: either way the room's project takes this one's place.
+        After::Join { invitation, name } => {
+            if let Err(why) = super::collab_share::join_now(app, ctx, invitation, name) {
+                app.ui.status = why;
+            }
+            return;
+        }
     };
     match (result, after) {
         (Ok(_), After::Close) => app.show_home_without_project(),

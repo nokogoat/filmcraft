@@ -50,7 +50,7 @@ pub fn start(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache:
         out.write_all(line.as_bytes()).is_ok()
     };
     let name = collab.name.clone().or_else(|| std::env::var("USER").ok()).or_else(|| std::env::var("USERNAME").ok()).unwrap_or_else(|| "Someone".into());
-    let key = std::env::var("FILMCRAFT_COLLAB_KEY").ok().filter(|k| !k.is_empty());
+    let key = collab.key.clone().or_else(|| std::env::var("FILMCRAFT_COLLAB_KEY").ok()).filter(|k| !k.is_empty());
     // Media files travel on connections of their own, one at a time, off the UI thread.
     let (jobs, todo) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
@@ -70,6 +70,128 @@ pub fn start(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache:
     let always_fetch = std::env::var("FILMCRAFT_COLLAB_MEDIA").is_ok_and(|v| v == "fetch");
     let media = Some(MediaLink { jobs, done, always_fetch });
     session.collab_start(Link { send: Box::new(send), recv, media }, &name, key, collab.host)
+}
+
+/// What File ▸ Share Project… and File ▸ Join a Project… need from the program: this computer's
+/// address, a new room key, and the connection itself. `cache` as for [`start`].
+pub fn host(cache: PathBuf) -> filmcraft_ui_egui::CollabHost {
+    filmcraft_ui_egui::CollabHost {
+        local_room: Box::new(|| format!("{}:{}", local_address(), filmcraft_engine::collab::invite::DEFAULT_PORT)),
+        new_key: Box::new(new_key),
+        connect: Box::new(move |session, ctx, request| connect(session, ctx, request, cache.clone())),
+    }
+}
+
+fn connect(session: &mut Session, ctx: &egui::Context, request: &filmcraft_ui_egui::CollabRequest, cache: PathBuf) -> Result<(), String> {
+    let name = Some(request.name.trim().to_string()).filter(|name| !name.is_empty());
+    let collab = Collab { relay: request.relay.clone(), host: request.host, name, key: request.key.clone() };
+    // Sharing at an address where no room answers yet opens the room, when the address is this computer's.
+    let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref())?) } else { None };
+    match (start(session, &collab, ctx, cache), opened) {
+        (Ok(()), Some(mut room)) => {
+            // The room goes on while people are in it, and ends by itself (`--once`): the others
+            // keep working if this program closes first. Waiting for it here only reaps it.
+            let _ = std::thread::Builder::new().name("collab-room".into()).spawn(move || drop(room.wait()));
+            Ok(())
+        }
+        (Ok(()), None) => Ok(()),
+        (Err(why), opened) => {
+            if let Some(mut room) = opened {
+                let _ = room.kill();
+                let _ = room.wait();
+            }
+            Err(why)
+        }
+    }
+}
+
+/// How long a room gets to answer.
+const ROOM_ANSWERS_IN: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Something listens at `relay`.
+fn answers(relay: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    relay.to_socket_addrs().is_ok_and(|mut found| found.any(|address| TcpStream::connect_timeout(&address, ROOM_ANSWERS_IN).is_ok()))
+}
+
+/// `host` names this computer: a room there is one this program can open.
+fn is_this_computer(host: &str) -> bool {
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        // an address is this computer's when a socket can be bound to it
+        Ok(ip) => ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok(),
+        Err(_) => host == "localhost",
+    }
+}
+
+/// Start `filmcraft-relay` (the program beside this one) for the room at `relay`, and wait until it listens.
+fn open_room(relay: &str, key: Option<&str>) -> Result<std::process::Child, String> {
+    let (host, port) = relay.rsplit_once(':').ok_or("a room's address ends with a port, like :9900")?;
+    if !is_this_computer(host) {
+        return Err(format!(
+            "No room answers at {relay}. Start filmcraft-relay on that computer first, or give this computer's own address to open the room here."
+        ));
+    }
+    let loopback = host == "localhost" || host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !loopback && key.is_none_or(str::is_empty) {
+        return Err("A room other computers can reach needs a key.".into());
+    }
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(format!("filmcraft-relay{}", std::env::consts::EXE_SUFFIX))))
+        .filter(|program| program.is_file())
+        .ok_or("filmcraft-relay is not beside this program: the room cannot be opened from here.")?;
+    let mut command = std::process::Command::new(program);
+    // every address of this computer: the one typed is the one the others are given
+    command.args(["--port", port, "--bind", if loopback { "127.0.0.1" } else { "0.0.0.0" }, "--once"]);
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match key {
+        Some(key) => command.env("FILMCRAFT_COLLAB_KEY", key),
+        None => command.env_remove("FILMCRAFT_COLLAB_KEY"),
+    };
+    let mut room = command.spawn().map_err(|e| format!("filmcraft-relay could not start: {e}"))?;
+    let local = format!("127.0.0.1:{port}");
+    for _ in 0..60 {
+        if answers(&local) {
+            return Ok(room);
+        }
+        if room.try_wait().ok().flatten().is_some() {
+            return Err(format!("The room could not open on port {port}: something else may be using it."));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = room.kill();
+    let _ = room.wait();
+    Err(format!("The room did not open on port {port}."))
+}
+
+/// The address the others on the network reach this computer at, as far as it can be told: the
+/// one its traffic leaves from. Nothing is sent to find it.
+fn local_address() -> String {
+    let found = std::net::UdpSocket::bind(("0.0.0.0", 0)).and_then(|socket| {
+        // 192.0.2.1 is a documentation address: connecting a UDP socket only picks the route
+        socket.connect(("192.0.2.1", 9))?;
+        socket.local_addr()
+    });
+    found.ok().map(|address| address.ip()).filter(|ip| !ip.is_unspecified()).map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string())
+}
+
+/// A room key nobody could guess: 128 bits from the system.
+fn new_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    let filled = std::fs::File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut bytes)).is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
+    if !filled {
+        // the standard library seeds every `RandomState` from the system's random source
+        for chunk in bytes.chunks_mut(8) {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes()[..chunk.len()]);
+        }
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Media file transfers with the relay's store: each on a connection of its own.
@@ -188,6 +310,24 @@ mod tests {
         let written: u64 = walk(&cache);
         assert_eq!(written, 0, "nothing of it is on this disk");
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn a_room_is_opened_only_on_this_computer() {
+        assert!(is_this_computer("127.0.0.1") && is_this_computer("localhost") && is_this_computer("[::1]"));
+        // a documentation address, and a name that is someone else's
+        assert!(!is_this_computer("192.0.2.1") && !is_this_computer("example.org"));
+        let refused = open_room("192.0.2.1:9900", Some("k")).map(|_| ()).unwrap_err();
+        assert!(refused.contains("192.0.2.1:9900"), "{refused}");
+        let local = local_address();
+        assert!(is_this_computer(&local), "{local} is where the others reach this computer");
+        assert!(open_room(&format!("{local}:9900"), None).is_err() || local == "127.0.0.1", "a room others can reach needs a key");
+    }
+
+    #[test]
+    fn room_keys_differ_and_fit_an_invitation() {
+        let (one, other) = (new_key(), new_key());
+        assert!(one != other && one.len() == 32 && one.bytes().all(|b| b.is_ascii_hexdigit()), "{one} {other}");
     }
 
     /// The bytes of every file under `dir`.

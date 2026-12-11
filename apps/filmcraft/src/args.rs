@@ -25,6 +25,7 @@ Options:
   --collab-join <addr>  open the project shared through the relay at <addr>
                      instead of a file (also: FILMCRAFT_COLLAB_KEY, the
                      relay's key when it has one)
+  filmcraft://…         an invitation (File > Share Project… makes one): join its room
   --collab-name <name>  the name the others see (default: the user name)
                      (FILMCRAFT_COLLAB_MEDIA=fetch: take every shared media
                      file from the relay, for two instances on one machine)
@@ -70,6 +71,8 @@ pub struct Collab {
     /// Offer the opened project to the room (otherwise: take the room's).
     pub host: bool,
     pub name: Option<String>,
+    /// The room key an invitation carried; without one, `FILMCRAFT_COLLAB_KEY`.
+    pub key: Option<String>,
 }
 
 /// Parse the arguments after the program name.
@@ -124,13 +127,21 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
                 if l.collab.is_some() {
                     return Err("--collab-host and --collab-join: give one, once".into());
                 }
-                l.collab = Some(Collab { relay, host: a == "--collab-host", name: None });
+                l.collab = Some(Collab { relay, host: a == "--collab-host", name: None, key: None });
             }
             "--collab-name" => collab_name = Some(args.next().ok_or("--collab-name needs a name")?.to_string_lossy().into_owned()),
             "--" => l.files.extend(args.by_ref().map(|f| f.to_string_lossy().into_owned())),
             // macOS adds a process serial number when it launches an app bundle
             _ if a.starts_with("-psn_") => {}
             _ if a.len() > 1 && a.starts_with('-') => return Err(format!("unknown option `{a}`")),
+            // an invitation, as a click on its link passes it: join that room
+            _ if a.starts_with(filmcraft_engine::collab::invite::SCHEME) => {
+                let invite = filmcraft_engine::collab::Invite::parse(&a)?;
+                if l.collab.is_some() {
+                    return Err("an invitation and --collab-host or --collab-join: give one, once".into());
+                }
+                l.collab = Some(Collab { relay: invite.relay, host: false, name: None, key: invite.key });
+            }
             _ => l.files.push(a.into_owned()),
         }
     }
@@ -397,6 +408,11 @@ mod tests {
         assert!(parse_args(&["--collab-host"]).is_err(), "missing address");
         assert!(parse_args(&["--collab-host", "a:1", "--collab-join", "a:1"]).is_err(), "both roles");
         assert!(parse_args(&["--collab-name", "Ana"]).is_err(), "a name without a room");
+        // an invitation on the command line (a click on its link) joins its room with its key
+        let invited = launch(&["filmcraft://example.org:4000#s3cret"]).collab.unwrap();
+        assert_eq!((invited.relay.as_str(), invited.host, invited.key.as_deref()), ("example.org:4000", false, Some("s3cret")));
+        assert!(launch(&["filmcraft://example.org:4000#s3cret"]).files.is_empty(), "an invitation is not a file to open");
+        assert!(parse_args(&["filmcraft://not an address"]).is_err());
     }
 
     #[test]

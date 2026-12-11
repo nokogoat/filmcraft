@@ -91,6 +91,20 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   esac
 done <"$source_dir/share/applications/$app_id.desktop" >"$prefix/share/applications/$desktop_id.desktop"
 
+# A click on an invitation (filmcraft://…) opens it in FilmCraft: a second entry, kept out of the
+# application menu, takes the link as it is (the main entry takes files). Not for a Nightly, which
+# claims no associations.
+invitation="$source_dir/share/applications/$app_id.invitation.desktop"
+if [[ "$nightly" = 0 && -f "$invitation" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      Exec=*) printf 'Exec="%s" %%u\n' "$exec_path" ;;
+      TryExec=*) printf 'TryExec=%s\n' "$try_path" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <"$invitation" >"$prefix/share/applications/$app_id.invitation.desktop"
+fi
+
 # Cache tools are optional; installing binaries must also work on minimal systems.
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q "$prefix/share/applications" || echo 'warning: desktop cache refresh failed' >&2

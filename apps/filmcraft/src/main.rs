@@ -627,6 +627,7 @@ fn app_creator(launch: Launch, graphics: Arc<Mutex<Start>>, created: Arc<AtomicB
             }
         }
         app.agents = agents(control_port, data_dir.clone().or_else(default_data_dir), &cc.egui_ctx);
+        app.hooks.collab = Some(collab_net::host(collab_cache(data_dir.as_deref())));
         // Live collaboration (prototype): the project is open by now, so a host has one to offer.
         if let Some(collab) = &collab
             && let Err(why) = collab_net::start(&mut app.session, collab, &cc.egui_ctx, collab_cache(data_dir.as_deref()))

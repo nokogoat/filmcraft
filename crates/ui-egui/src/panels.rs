@@ -8,6 +8,7 @@ pub mod caption_import;
 pub(crate) mod chooser;
 pub mod clip_dialogs;
 pub mod clip_mismatch;
+pub(crate) mod collab_share;
 pub mod color_dialogs;
 pub(crate) mod command_forms;
 pub mod dialogs;

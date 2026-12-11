@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FilmCraft
+Comment=Join a project from its invitation
+Exec=filmcraft %u
+TryExec=filmcraft
+Icon=ai.storyteller.filmcraft
+Terminal=false
+NoDisplay=true
+StartupWMClass=ai.storyteller.filmcraft
+MimeType=x-scheme-handler/filmcraft;

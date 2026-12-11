@@ -3800,3 +3800,24 @@
 	AV1 3840×2160, VBR 1 pass, 35 Mbps target, AAC 320 kbps	AV1 3840×2160, VBR 1 paso, objetivo 35 Mbps, AAC 320 kbps
 	The clip's effects changed while the LUT was chosen; the LUT was not set.	Los efectos del clip cambiaron mientras se elegía la LUT; la LUT no se aplicó.
 	Eyedropper: the clip's effects changed; arm it again	Cuentagotas: los efectos del clip cambiaron; vuelva a activarlo
+	Share Project…	Compartir proyecto…
+	Join a Project…	Unirse a un proyecto…
+	This build cannot share a project.	Esta versión no puede compartir un proyecto.
+	This project is already shared.	Este proyecto ya está compartido.
+	Share Project	Compartir proyecto
+	Your name	Su nombre
+	Room address	Dirección de la sala
+	Room key	Clave de la sala
+	The room is where the project is shared. With this computer's address, the room opens here and closes when everyone has left. To use a room that is already running, on a server for example, give its address and its key.	La sala es donde se comparte el proyecto. Con la dirección de este ordenador, la sala se abre aquí y se cierra cuando todos se han ido. Para usar una sala que ya está en marcha, en un servidor por ejemplo, indique su dirección y su clave.
+	The connection is not encrypted, and anyone who has the invitation can change the project.	La conexión no está cifrada, y cualquiera que tenga la invitación puede modificar el proyecto.
+	The project is shared. The invitation is copied.	El proyecto está compartido. La invitación se ha copiado.
+	The invitation is copied.	La invitación se ha copiado.
+	Invite People	Invitar a personas
+	Invitation	Invitación
+	Send this line to the people you invite. They choose Join a Project… in the File menu and paste it. OK copies it.	Envíe esta línea a las personas que invita. Ellas eligen Unirse a un proyecto… en el menú Archivo y la pegan. Aceptar la copia.
+	Anyone who has it can change this project.	Cualquiera que la tenga puede modificar este proyecto.
+	This build cannot join a shared project.	Esta versión no puede unirse a un proyecto compartido.
+	Join a Project	Unirse a un proyecto
+	Paste the invitation you were sent. The shared project opens in place of the one open here.	Pegue la invitación que ha recibido. El proyecto compartido se abre en lugar del que está abierto aquí.
+	A shared project is open. Close it before joining another.	Hay un proyecto compartido abierto. Ciérrelo antes de unirse a otro.
+	Joining the shared project…	Uniéndose al proyecto compartido…

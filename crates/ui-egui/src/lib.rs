@@ -109,7 +109,7 @@ pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
 pub use gpu::gpu_compositor_unsupported;
 pub use hooks::{AudioDevices, AudioOut};
 // Kept for readers not yet migrated: HostHooks, ClipboardMedia, RelinkHint, SystemThemeFn; remove when they migrate
-pub use hooks::{ClipboardMedia, HostHooks, RelinkHint, SystemThemeFn};
+pub use hooks::{ClipboardMedia, CollabHost, CollabRequest, HostHooks, RelinkHint, SystemThemeFn};
 
 pub(crate) use native_dialogs::EXPORT_SAVE_DIALOGS;
 
@@ -266,6 +266,10 @@ pub struct FilmcraftApp {
     pub(crate) hosted_color_panel: widgets::color_picker::HostedPanel,
     /// The open Save changes prompt.
     pub(crate) save_prompt: Option<panels::save_prompts::SavePrompt>,
+    /// The invitation to the room this project is shared in (File ▸ Share Project… shows it again).
+    pub(crate) collab_invite: Option<String>,
+    /// Sharing just started: the next pass shows the invitation.
+    pub(crate) collab_show_invite: bool,
     /// The open Delete Redoable prompt.
     pub(crate) history_prompt: Option<craft::ui::dialog::DialogId>,
     /// The open hosted forms.

@@ -25,6 +25,9 @@ use std::sync::mpsc::{Sender, channel};
 /// A line longer than this is not a message of ours (the largest is a whole project).
 const MAX_LINE: u64 = 256 << 20;
 
+/// How long a room opened with `--once` waits for someone while it is empty.
+const NOBODY_CAME: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// How long a write to one connection may make no progress.
 const SLOW_PEER: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -45,8 +48,14 @@ struct Conn {
 
 fn main() -> ExitCode {
     let (mut port, mut bind) = (9900u16, "127.0.0.1".to_string());
+    // `--once`: a room an editor opened for one session; it ends when the last person has left
+    let mut once = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--once" {
+            once = true;
+            continue;
+        }
         let parsed = match (a.as_str(), args.next()) {
             ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
             ("--bind", Some(v)) => {
@@ -56,7 +65,7 @@ fn main() -> ExitCode {
             _ => false,
         };
         if !parsed {
-            eprintln!("usage: filmcraft-relay [--port 9900] [--bind 127.0.0.1]   (key: FILMCRAFT_COLLAB_KEY)");
+            eprintln!("usage: filmcraft-relay [--port 9900] [--bind 127.0.0.1] [--once]   (key: FILMCRAFT_COLLAB_KEY)");
             return ExitCode::from(2);
         }
     }
@@ -91,7 +100,16 @@ fn main() -> ExitCode {
 
     let mut room = Room::new(key.clone());
     let mut conns: HashMap<u64, Conn> = HashMap::new();
-    for event in rx {
+    loop {
+        // a room opened for one session does not wait forever for its first person
+        let event = match once && room.peers() == 0 {
+            true => rx.recv_timeout(NOBODY_CAME).ok(),
+            false => rx.recv().ok(),
+        };
+        let Some(event) = event else {
+            eprintln!("nobody is in the room: it closes");
+            break;
+        };
         match event {
             Event::Open(id, out) => {
                 conns.insert(id, Conn { out, site: None });
@@ -106,11 +124,15 @@ fn main() -> ExitCode {
                         eprintln!("the room is empty: its document and media files are dropped");
                         store.empty();
                         room = Room::new(key.clone());
+                        if once {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&store.dir);
     ExitCode::SUCCESS
 }
 

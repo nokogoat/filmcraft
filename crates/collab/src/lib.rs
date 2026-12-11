@@ -17,11 +17,13 @@
 
 pub mod client;
 pub mod doc;
+pub mod invite;
 pub mod patch;
 pub mod room;
 pub mod wire;
 
 pub use client::{Client, Local, Remote};
+pub use invite::Invite;
 pub use patch::{Op, Patch, Seg};
 pub use room::{Room, To};
 pub use wire::{ClientMsg, MediaInfo, PeerInfo, ServerMsg};

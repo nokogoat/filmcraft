@@ -9,6 +9,7 @@
 //! it is restored ([`rebased`]), so Undo takes back one's own step and nothing of anyone else's.
 
 use crate::{Event, Session};
+pub use filmcraft_collab::invite::{self, Invite};
 use filmcraft_collab::patch::apply;
 use filmcraft_collab::{Client, ClientMsg, MediaInfo, ServerMsg, doc};
 use filmcraft_project::{ClipId, ItemId, MediaRef, Project};
@@ -469,6 +470,11 @@ impl Session {
     pub fn collab_held(&self) -> Vec<(ClipId, u32, String)> {
         let Some(c) = &self.collab else { return Vec::new() };
         c.held_by_others().into_iter().map(|(clip, site)| (ClipId(clip), site, c.peers.get(&site).cloned().unwrap_or_default())).collect()
+    }
+
+    /// In a room or on the way into one.
+    pub fn collab_on(&self) -> bool {
+        self.collab.is_some()
     }
 
     pub fn collab_stop(&mut self) {

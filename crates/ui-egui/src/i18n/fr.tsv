@@ -3783,3 +3783,24 @@
 	AV1 2160p 4K Ultra HD	AV1 2160p 4K Ultra HD
 	AV1 1920×1080, VBR 1 pass, 14 Mbps target, AAC 320 kbps	AV1 1920×1080, VBR 1 passe, cible 14 Mbps, AAC 320 kbps
 	AV1 3840×2160, VBR 1 pass, 35 Mbps target, AAC 320 kbps	AV1 3840×2160, VBR 1 passe, cible 35 Mbps, AAC 320 kbps
+	Share Project…	Partager le projet…
+	Join a Project…	Rejoindre un projet…
+	This build cannot share a project.	Cette version ne peut pas partager de projet.
+	This project is already shared.	Ce projet est déjà partagé.
+	Share Project	Partager le projet
+	Your name	Votre nom
+	Room address	Adresse de la salle
+	Room key	Clé de la salle
+	The room is where the project is shared. With this computer's address, the room opens here and closes when everyone has left. To use a room that is already running, on a server for example, give its address and its key.	La salle est l'endroit où le projet est partagé. Avec l'adresse de cet ordinateur, la salle s'ouvre ici et se ferme quand tout le monde est parti. Pour utiliser une salle déjà lancée, sur un serveur par exemple, indiquez son adresse et sa clé.
+	The connection is not encrypted, and anyone who has the invitation can change the project.	La connexion n'est pas chiffrée, et toute personne qui a l'invitation peut modifier le projet.
+	The project is shared. The invitation is copied.	Le projet est partagé. L'invitation est copiée.
+	The invitation is copied.	L'invitation est copiée.
+	Invite People	Inviter des personnes
+	Invitation	Invitation
+	Send this line to the people you invite. They choose Join a Project… in the File menu and paste it. OK copies it.	Envoyez cette ligne aux personnes que vous invitez. Elles choisissent Rejoindre un projet… dans le menu Fichier et la collent. OK la copie.
+	Anyone who has it can change this project.	Toute personne qui l'a peut modifier ce projet.
+	This build cannot join a shared project.	Cette version ne peut pas rejoindre un projet partagé.
+	Join a Project	Rejoindre un projet
+	Paste the invitation you were sent. The shared project opens in place of the one open here.	Collez l'invitation que vous avez reçue. Le projet partagé s'ouvre à la place de celui qui est ouvert ici.
+	A shared project is open. Close it before joining another.	Un projet partagé est ouvert. Fermez-le avant d'en rejoindre un autre.
+	Joining the shared project…	Connexion au projet partagé…

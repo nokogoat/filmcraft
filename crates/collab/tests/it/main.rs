@@ -187,3 +187,28 @@ fn an_order_that_names_an_id_twice_places_it_where_it_is_first_named() {
     let ids: Vec<u64> = d["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_u64().unwrap()).collect();
     assert_eq!(ids, [2, 1]);
 }
+
+#[test]
+fn an_invitation_comes_back_as_it_was_sent() {
+    use filmcraft_collab::Invite;
+    for (relay, key) in [("192.168.1.20:9900", Some("a1b2c3")), ("example.org:4000", Some("a key / with #signs & é")), ("[::1]:9900", None)] {
+        let invite = Invite::new(relay, key).unwrap();
+        let link = invite.link();
+        assert!(link.starts_with("filmcraft://") && !link.contains(' '), "{link}");
+        assert_eq!(Invite::parse(&format!("  {link}\n")).unwrap(), invite, "{link}");
+    }
+    // typed by hand: no scheme, no port
+    let typed = Invite::parse("example.org#k").unwrap();
+    assert_eq!((typed.relay.as_str(), typed.key.as_deref()), ("example.org:9900", Some("k")));
+}
+
+#[test]
+fn what_is_not_an_invitation_is_refused_with_a_reason() {
+    use filmcraft_collab::Invite;
+    for bad in
+        ["", "https://example.org/x", "filmcraft://", "filmcraft://host:port#k", "filmcraft://host:0", "filmcraft://a b:9900", "filmcraft://host:9900#%zz"]
+    {
+        let refused = Invite::parse(bad);
+        assert!(refused.as_ref().is_err_and(|why| !why.is_empty()), "{bad:?} gave {refused:?}");
+    }
+}
