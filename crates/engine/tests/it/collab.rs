@@ -418,7 +418,7 @@ fn a_file_already_at_the_path_is_kept_only_if_it_is_the_shared_one() {
 
 /// Someone in the room, with no session behind them, who sends whatever they like.
 fn intruder(net: &mut Net, patch: Value) {
-    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X"})).unwrap()).unwrap();
+    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X", "version": filmcraft_engine::collab::VERSION})).unwrap()).unwrap();
     net.deliver(out);
     let out = net.room.handle(site, serde_json::from_value(json!({"t": "op", "id": 1, "patch": patch})).unwrap());
     net.deliver(out);
@@ -457,12 +457,37 @@ fn a_file_is_sent_only_by_whoever_brought_its_path_into_the_project() {
 }
 
 #[test]
+fn a_room_takes_only_the_version_of_whoever_opened_it() {
+    // A opened the room and B is in it, both with this program
+    let mut net = Net::pair();
+    let hello = |version: Value| {
+        let mut hello = json!({"t": "hello", "name": "X"});
+        if !version.is_null() {
+            hello["version"] = version;
+        }
+        serde_json::from_value(hello).unwrap()
+    };
+    let before = net.room.peers();
+    for other in [json!("999.0.0"), json!(format!("{}-x", filmcraft_engine::collab::VERSION)), Value::Null] {
+        let refused = net.room.join(hello(other.clone())).unwrap_err();
+        // the person reads which version the project is shared from, to go and get it
+        assert!(refused.contains(filmcraft_engine::collab::VERSION) && refused.contains("same version"), "{other}: {refused}");
+    }
+    assert_eq!(net.room.peers(), before, "nobody came in");
+    assert!(net.room.join(hello(json!(filmcraft_engine::collab::VERSION))).is_ok());
+    // what a refusal shows of the other end's version is one short word
+    let refused = net.room.join(hello(json!(format!("9\n{}", "9".repeat(5_000))))).unwrap_err();
+    assert!(refused.len() < 400 && !refused.contains('\n'), "{}", refused.len());
+}
+
+#[test]
 fn the_room_passes_on_only_what_the_others_can_afford_to_show() {
     use filmcraft_collab::ServerMsg;
     use filmcraft_collab::room::{MAX_HELD, MAX_NAME, MAX_PRESENCE};
     let mut net = Net::pair();
     let long = format!("X\n{}", "x".repeat(10_000));
-    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": long})).unwrap()).unwrap();
+    let (site, out) =
+        net.room.join(serde_json::from_value(json!({"t": "hello", "name": long, "version": filmcraft_engine::collab::VERSION})).unwrap()).unwrap();
     let names: Vec<&String> = out.iter().filter_map(|(_, msg)| if let ServerMsg::Peer { name, .. } = msg { Some(name) } else { None }).collect();
     assert!(matches!(&names[..], [name] if name.chars().count() == MAX_NAME && !name.contains('\n')), "{names:?}");
 
@@ -487,7 +512,7 @@ fn a_media_announcement_counts_for_a_file_of_the_project_and_the_first_one_stand
     net.a().execute("file.import", json!({"paths": [voice]})).unwrap();
     net.settle();
     net.peers.iter().for_each(|p| p.jobs.try_iter().for_each(drop));
-    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X"})).unwrap()).unwrap();
+    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X", "version": filmcraft_engine::collab::VERSION})).unwrap()).unwrap();
     net.deliver(out);
 
     // a file the project does not name: nobody is told, so nobody fetches it

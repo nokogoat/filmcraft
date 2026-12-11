@@ -8,10 +8,14 @@ use serde_json::Value;
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ClientMsg {
     /// First message. `doc` is offered by whoever opens the room and left out by whoever joins it.
+    /// `version` is the program's: the room takes only people who run the version of whoever
+    /// opened it, because two versions do not read a project the same way.
     Hello {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         doc: Option<Value>,
     },

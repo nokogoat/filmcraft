@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
+/// The program's version, as a room compares it: everyone in a room runs the same one.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The connection to the room, as the host made it: one JSON line per message each way.
 pub struct Link {
     /// Send a line; `false` when the connection is gone.
@@ -445,7 +448,7 @@ impl Session {
             media_seen: None,
             media_mine: BTreeSet::new(),
         };
-        collab.send(&ClientMsg::Hello { name: name.to_string(), key, doc: offered })?;
+        collab.send(&ClientMsg::Hello { name: name.to_string(), key, version: Some(VERSION.to_string()), doc: offered })?;
         self.collab = Some(collab);
         Ok(())
     }

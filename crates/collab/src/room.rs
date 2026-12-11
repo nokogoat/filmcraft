@@ -20,6 +20,8 @@ pub type Out = Vec<(To, ServerMsg)>;
 pub struct Room {
     /// What a `Hello` must carry, when the relay was started with one.
     pub key: Option<String>,
+    /// The program version of whoever opened the room: the one everybody in it runs.
+    version: Option<String>,
     doc: Option<Value>,
     /// The document passes its structural rules; one that never did is not held to them.
     sound: bool,
@@ -38,6 +40,12 @@ pub const MAX_NAME: usize = 64;
 pub const MAX_PRESENCE: usize = 64 << 10;
 /// The most entities one person holds at once.
 pub const MAX_HELD: usize = 1 << 16;
+
+/// A version as a refusal shows it: it comes from the other end, so one short word of it.
+fn shown_version(version: Option<&str>) -> String {
+    let shown: String = version.unwrap_or_default().chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
+    if shown.is_empty() { "of an unknown version".into() } else { shown }
+}
 
 /// A name as the others see it: one short line.
 fn shown_name(name: &str) -> String {
@@ -110,13 +118,22 @@ impl Room {
 
     /// A connection's first message. `Ok`: its site and what to send; `Err`: why it is refused.
     pub fn join(&mut self, hello: ClientMsg) -> Result<(u32, Out), String> {
-        let ClientMsg::Hello { name, key, doc } = hello else {
+        let ClientMsg::Hello { name, key, version, doc } = hello else {
             return Err("the first message must be `hello`".into());
         };
         if self.key.is_some() && self.key != key {
             return Err("wrong room key".into());
         }
         let hosting = doc.is_some();
+        // Said to someone who has the key only. A change one version makes can be one another
+        // version does not know, and the projects would drift apart without anyone seeing it.
+        if !hosting && self.doc.is_some() && self.version != version {
+            return Err(format!(
+                "This project is shared from FilmCraft {}, and you have FilmCraft {}. Everyone in a shared project needs the same version.",
+                shown_version(self.version.as_deref()),
+                shown_version(version.as_deref())
+            ));
+        }
         match (doc, &self.doc) {
             (Some(_), Some(_)) => return Err("this room already has a document: join it instead of hosting".into()),
             (None, None) => return Err("this room has no document yet: someone has to host one first".into()),
@@ -124,6 +141,7 @@ impl Room {
                 crate::doc::from_doc(&doc).map_err(|e| format!("the offered document is not a project: {e}"))?;
                 self.sound = check_doc(&doc).is_ok();
                 self.doc = Some(doc);
+                self.version = version;
             }
             (None, Some(_)) => {}
         }
