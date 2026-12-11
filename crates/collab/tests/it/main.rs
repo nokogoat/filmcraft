@@ -168,3 +168,22 @@ fn a_media_key_cannot_name_a_file_outside_the_store() {
         assert!(!media_key_ok(bad), "{bad:?} would be accepted");
     }
 }
+
+#[test]
+fn a_relay_other_machines_can_reach_is_told_apart_from_a_local_one() {
+    use filmcraft_collab::room::open_to_others;
+    for local in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"] {
+        assert!(!open_to_others(local), "{local}");
+    }
+    for open in ["0.0.0.0", "::", "192.168.1.20", "10.0.0.4", "relay.example.org", ""] {
+        assert!(open_to_others(open), "{open:?}");
+    }
+}
+
+#[test]
+fn an_order_that_names_an_id_twice_places_it_where_it_is_first_named() {
+    let mut d = doc();
+    apply(&mut d, &[Op::Order { path: vec![filmcraft_collab::Seg::Key("tracks".into())], ids: vec![2, 1, 2] }]);
+    let ids: Vec<u64> = d["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [2, 1]);
+}

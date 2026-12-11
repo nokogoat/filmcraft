@@ -415,3 +415,93 @@ fn a_file_already_at_the_path_is_kept_only_if_it_is_the_shared_one() {
     assert_eq!(jobs, [MediaJob::Download { path: paths[1].clone(), key: "10-00".into(), size: 16 }]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Someone in the room, with no session behind them, who sends whatever they like.
+fn intruder(net: &mut Net, patch: Value) {
+    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X"})).unwrap()).unwrap();
+    net.deliver(out);
+    let out = net.room.handle(site, serde_json::from_value(json!({"t": "op", "id": 1, "patch": patch})).unwrap());
+    net.deliver(out);
+    net.settle();
+}
+
+#[test]
+fn a_file_is_sent_only_by_whoever_brought_its_path_into_the_project() {
+    let dir = std::env::temp_dir().join(format!("filmcraft-collab-test-private-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (voice, private) = (dir.join("voice.wav"), dir.join("private.wav"));
+    wav(&voice);
+    wav(&private);
+    let (voice, private) = (voice.to_str().unwrap().to_string(), private.to_str().unwrap().to_string());
+
+    let mut net = Net::pair();
+    net.a().execute("file.import", json!({"paths": [voice]})).unwrap();
+    net.settle();
+    let sent: Vec<MediaJob> = net.peers[0].jobs.try_iter().collect();
+    assert!(matches!(&sent[..], [MediaJob::Upload { path, .. }] if *path == voice), "{sent:?}");
+    let item = net.a().project.items.values().find(|i| i.name == "voice.wav").unwrap().id.0;
+
+    // someone else points that media item at a file that is on A's disk and was never in the project
+    intruder(&mut net, json!([{"op": "set", "path": ["items", item.to_string(), "kind", "Media", "media", "File", "path"], "value": private}]));
+    assert_eq!(shared(net.a())["items"][item.to_string()]["kind"]["Media"]["media"]["File"]["path"], json!(private), "the change did arrive");
+    let asked: Vec<MediaJob> = net.peers.iter().flat_map(|p| p.jobs.try_iter()).collect();
+    assert!(asked.iter().all(|job| !matches!(job, MediaJob::Upload { .. })), "nobody sends a file because someone else named it: {asked:?}");
+
+    // and a media item someone else adds, then points elsewhere
+    let extra = json!({"id": 777, "name": "x", "kind": shared(net.a())["items"][item.to_string()]["kind"].clone()});
+    intruder(&mut net, json!([{"op": "set", "path": ["items", "777"], "value": extra}]));
+    intruder(&mut net, json!([{"op": "set", "path": ["items", "777", "kind", "Media", "media", "File", "path"], "value": voice}]));
+    let asked: Vec<MediaJob> = net.peers.iter().flat_map(|p| p.jobs.try_iter()).collect();
+    assert!(asked.iter().all(|job| !matches!(job, MediaJob::Upload { .. })), "{asked:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_room_passes_on_only_what_the_others_can_afford_to_show() {
+    use filmcraft_collab::ServerMsg;
+    use filmcraft_collab::room::{MAX_HELD, MAX_NAME, MAX_PRESENCE};
+    let mut net = Net::pair();
+    let long = format!("X\n{}", "x".repeat(10_000));
+    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": long})).unwrap()).unwrap();
+    let names: Vec<&String> = out.iter().filter_map(|(_, msg)| if let ServerMsg::Peer { name, .. } = msg { Some(name) } else { None }).collect();
+    assert!(matches!(&names[..], [name] if name.chars().count() == MAX_NAME && !name.contains('\n')), "{names:?}");
+
+    let small = net.room.handle(site, serde_json::from_value(json!({"t": "presence", "data": {"playhead": 12}})).unwrap());
+    assert_eq!(small.len(), 1);
+    let huge = json!({"t": "presence", "data": {"drag": vec![0u8; MAX_PRESENCE]}});
+    assert!(net.room.handle(site, serde_json::from_value(huge).unwrap()).is_empty(), "a presence nobody could draw is dropped");
+
+    let ids: Vec<u64> = (1_000_000..1_000_000 + MAX_HELD as u64 + 50).collect();
+    let out = net.room.handle(site, serde_json::from_value(json!({"t": "hold", "ids": ids})).unwrap());
+    assert!(matches!(&out[..], [(_, ServerMsg::Held { ids, .. })] if ids.len() == MAX_HELD), "{}", out.len());
+}
+
+#[test]
+fn a_media_announcement_counts_for_a_file_of_the_project_and_the_first_one_stands() {
+    let dir = std::env::temp_dir().join(format!("filmcraft-collab-test-announce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let voice = dir.join("voice.wav");
+    wav(&voice);
+    let voice = voice.to_str().unwrap().to_string();
+    let mut net = Net::pair();
+    net.a().execute("file.import", json!({"paths": [voice]})).unwrap();
+    net.settle();
+    net.peers.iter().for_each(|p| p.jobs.try_iter().for_each(drop));
+    let (site, out) = net.room.join(serde_json::from_value(json!({"t": "hello", "name": "X"})).unwrap()).unwrap();
+    net.deliver(out);
+
+    // a file the project does not name: nobody is told, so nobody fetches it
+    let out = net.room.handle(site, serde_json::from_value(json!({"t": "media", "path": "/somewhere/else.wav", "key": "10-00", "size": 16})).unwrap());
+    assert!(out.is_empty(), "{}", out.len());
+
+    // the file's own announcement, then another one for the same path: the first stays
+    net.peers[0].done.send(MediaDone::Uploaded { path: voice.clone(), key: "1f40-00".into(), size: 16044 }).unwrap();
+    net.settle();
+    assert_eq!(net.peers[1].jobs.try_recv().unwrap(), MediaJob::Download { path: voice.clone(), key: "1f40-00".into(), size: 16044 });
+    let out = net.room.handle(site, serde_json::from_value(json!({"t": "media", "path": voice, "key": "10-00", "size": 16})).unwrap());
+    net.deliver(out);
+    net.settle();
+    let asked: Vec<MediaJob> = net.peers.iter().flat_map(|p| p.jobs.try_iter()).collect();
+    assert!(asked.is_empty(), "nobody fetches a second file for a path that has one: {asked:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

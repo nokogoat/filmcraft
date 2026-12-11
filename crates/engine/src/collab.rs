@@ -92,9 +92,11 @@ pub struct Collab {
     media_busy: BTreeSet<String>,
     /// The project the media files were last looked over for; `None` asks for a new look.
     media_seen: Option<Arc<Project>>,
-    /// Paths that came in with the others' changes: whoever brought a file in sends it, nobody
-    /// else does, even with the same file at the same path.
-    media_foreign: BTreeSet<String>,
+    /// The media file paths this person brought into the project, by a change made here or in
+    /// the project they opened the room with. Only those are ever read and sent to the room: a
+    /// path that arrived in someone else's change names a file of theirs, whatever is at that
+    /// path on this disk.
+    media_mine: BTreeSet<String>,
 }
 
 fn address(p: &Arc<Project>) -> usize {
@@ -122,6 +124,9 @@ impl Collab {
             && let State::Live(client) = &mut self.state
         {
             let local = client.local(&doc::to_doc(&s.project)?);
+            // `seen` holds everything the others did so far: a path it lacks came from this person
+            let before = file_paths(&self.seen);
+            self.media_mine.extend(file_paths(&s.project).into_iter().filter(|path| !before.contains(path)));
             self.seen = s.project.clone();
             self.tags.insert(address(&s.project), client.foreign_len());
             if let Some(msg) = &local.msg {
@@ -160,6 +165,7 @@ impl Collab {
                     Some(offered) => {
                         let p = Arc::make_mut(&mut s.project);
                         p.next_id = p.next_id.max(base);
+                        self.media_mine = file_paths(&s.project);
                         offered
                     }
                     None => {
@@ -172,7 +178,6 @@ impl Collab {
                         }
                         self.epoch = s.document_epoch;
                         self.seen = s.project.clone();
-                        self.media_foreign = s.project.items.values().filter_map(|i| i.as_media()).filter_map(|m| file_path(&m.media)).cloned().collect();
                         shared
                     }
                 };
@@ -308,7 +313,7 @@ impl Collab {
                     }
                     MediaJob::Download { path: path.clone(), key: info.key.clone(), size: info.size }
                 }
-                (None, Some(file)) if !self.media_foreign.contains(path) => MediaJob::Upload { path: path.clone(), file },
+                (None, Some(file)) if self.media_mine.contains(path) => MediaJob::Upload { path: path.clone(), file },
                 _ => continue,
             };
             self.media_busy.insert(path.clone());
@@ -349,7 +354,6 @@ impl Collab {
             .collect();
         let gone: Vec<_> = s.project.items.keys().filter(|id| !project.items.contains_key(id)).copied().collect();
         let media_changed = !paths.is_empty() || !gone.is_empty();
-        self.media_foreign.extend(paths.iter().cloned());
         s.media.add_stored_paths(paths, None);
         gone.into_iter().for_each(|id| s.media.remove(id));
         s.project = Arc::new(project);
@@ -387,6 +391,11 @@ pub(crate) fn rebased(s: &Session, snapshot: Arc<Project>) -> Arc<Project> {
         Arc::make_mut(&mut out).next_id = s.project.next_id;
     }
     out
+}
+
+/// The files the media items of `project` name.
+fn file_paths(project: &Project) -> BTreeSet<String> {
+    project.items.values().filter_map(|i| i.as_media()).filter_map(|m| file_path(&m.media)).cloned().collect()
 }
 
 fn file_path(media: &MediaRef) -> Option<&String> {
@@ -433,7 +442,7 @@ impl Session {
             media: BTreeMap::new(),
             media_busy: BTreeSet::new(),
             media_seen: None,
-            media_foreign: BTreeSet::new(),
+            media_mine: BTreeSet::new(),
         };
         collab.send(&ClientMsg::Hello { name: name.to_string(), key, doc: offered })?;
         self.collab = Some(collab);

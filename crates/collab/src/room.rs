@@ -32,6 +32,33 @@ pub struct Room {
     media: BTreeMap<String, MediaInfo>,
 }
 
+/// The longest name a person is shown by to the others.
+pub const MAX_NAME: usize = 64;
+/// The largest presence (its JSON text) the room passes on: it is redrawn on every frame of everyone else's window.
+pub const MAX_PRESENCE: usize = 64 << 10;
+/// The most entities one person holds at once.
+pub const MAX_HELD: usize = 1 << 16;
+
+/// A name as the others see it: one short line.
+fn shown_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+    if name.trim().is_empty() { "?".to_string() } else { name }
+}
+
+/// A relay bound to `bind` is reachable from other machines: it needs a room key.
+pub fn open_to_others(bind: &str) -> bool {
+    match bind.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => bind != "localhost",
+    }
+}
+
+/// `doc` has a media item whose file is `path`.
+fn names_media(doc: &Value, path: &str) -> bool {
+    let Some(items) = doc.get("items").and_then(Value::as_object) else { return false };
+    items.values().any(|item| item.pointer("/kind/Media/media/File/path").and_then(Value::as_str) == Some(path))
+}
+
 /// The keys a store accepts: short, and nothing a file name could misread.
 pub fn media_key_ok(key: &str) -> bool {
     !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -100,6 +127,7 @@ impl Room {
             }
             (None, Some(_)) => {}
         }
+        let name = shown_name(&name);
         self.last_site += 1;
         let site = self.last_site;
         let peers = self.peers.iter().map(|(site, name)| PeerInfo { site: *site, name: name.clone() }).collect();
@@ -132,10 +160,16 @@ impl Room {
                     }
                 }
             }
-            ClientMsg::Presence { data } => vec![(To::Others(site), ServerMsg::Presence { site, data })],
+            ClientMsg::Presence { data } => {
+                // an oversized one is dropped: the others keep the last they were told
+                if serde_json::to_string(&data).map_or(true, |text| text.len() > MAX_PRESENCE) {
+                    return Vec::new();
+                }
+                vec![(To::Others(site), ServerMsg::Presence { site, data })]
+            }
             ClientMsg::Hold { ids } => {
                 let taken = self.held_by_others(site);
-                let granted: BTreeSet<u64> = ids.into_iter().filter(|id| !taken.contains(id)).collect();
+                let granted: BTreeSet<u64> = ids.into_iter().filter(|id| !taken.contains(id)).take(MAX_HELD).collect();
                 let ids = granted.iter().copied().collect();
                 if granted.is_empty() {
                     self.held.remove(&site);
@@ -148,8 +182,13 @@ impl Room {
                 if !media_key_ok(&key) {
                     return vec![(To::One(site), ServerMsg::Error { why: "bad media key".into() })];
                 }
-                self.media.entry(path.clone()).or_insert(MediaInfo { path: path.clone(), key: key.clone(), size });
-                vec![(To::All, ServerMsg::Media { path, key, size })]
+                // Only a file the project names is announced, and the first announcement stands: the
+                // others fetch what is announced without being asked.
+                if !self.doc.as_ref().is_some_and(|doc| names_media(doc, &path)) {
+                    return Vec::new();
+                }
+                let known = self.media.entry(path.clone()).or_insert(MediaInfo { path, key, size }).clone();
+                vec![(To::All, ServerMsg::Media { path: known.path, key: known.key, size: known.size })]
             }
             ClientMsg::Hello { .. } => vec![(To::One(site), ServerMsg::Error { why: "already joined".into() })],
         }

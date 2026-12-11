@@ -195,7 +195,11 @@ fn step(node: &mut Value, path: &[Seg], op: &Op) -> bool {
 
 fn reorder(node: &mut Value, order: &[u64]) -> bool {
     let Value::Array(list) = node else { return false };
-    let rank = |e: &Value| e.get("id").and_then(Value::as_u64).and_then(|id| order.iter().position(|o| *o == id)).unwrap_or(usize::MAX);
-    list.sort_by_key(rank);
+    // the first place an id is named at; a list of any length is sorted in one pass over `order`
+    let mut place: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(order.len());
+    for (at, id) in order.iter().enumerate() {
+        place.entry(*id).or_insert(at);
+    }
+    list.sort_by_key(|e| e.get("id").and_then(Value::as_u64).and_then(|id| place.get(&id).copied()).unwrap_or(usize::MAX));
     true
 }

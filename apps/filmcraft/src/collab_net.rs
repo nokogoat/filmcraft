@@ -146,6 +146,10 @@ impl Transfers {
             writeln!(out, "{}", serde_json::json!({"t": "get", "key": key, "room": self.key}))?;
             let mut reader = BufReader::new(out);
             let there = Self::answer(&mut reader)?["size"].as_u64().unwrap_or(0);
+            if there != size {
+                // nothing is written: the store's word alone does not decide how much lands on this disk
+                return Err(std::io::Error::other(format!("the store has {there} bytes under that key, not {size}")));
+            }
             let part = self.cache.join(format!("{key}.part"));
             let got = std::io::copy(&mut reader.take(there), &mut std::fs::File::create(&part)?)?;
             if got != size {
@@ -155,5 +159,39 @@ impl Transfers {
             std::fs::rename(&part, &file)?;
         }
         file.into_os_string().into_string().map_err(|_| std::io::Error::other("the cache folder's name is not text"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_download_takes_no_more_than_the_room_announced() {
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = relay.local_addr().unwrap().to_string();
+        // a store that says the file is far larger than announced, and sends that much
+        let serving = std::thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            let mut asked = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut asked).unwrap();
+            let _ = writeln!(stream, "{}", serde_json::json!({"ok": true, "size": 1 << 20}));
+            let _ = stream.write_all(&vec![7u8; 1 << 20]);
+        });
+        let cache = std::env::temp_dir().join(format!("filmcraft-test-download-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let transfers = Transfers { relay: address, key: None, cache: cache.clone() };
+        let answer = transfers.download("/far/away/voice.wav", "10-00", 16);
+        serving.join().unwrap();
+        assert!(answer.is_err(), "{answer:?}");
+        let written: u64 = walk(&cache);
+        assert_eq!(written, 0, "nothing of it is on this disk");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// The bytes of every file under `dir`.
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { e.metadata().unwrap().len() }).sum()
     }
 }

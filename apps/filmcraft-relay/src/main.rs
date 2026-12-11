@@ -25,6 +25,9 @@ use std::sync::mpsc::{Sender, channel};
 /// A line longer than this is not a message of ours (the largest is a whole project).
 const MAX_LINE: u64 = 256 << 20;
 
+/// How long a write to one connection may make no progress.
+const SLOW_PEER: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The largest media file the store keeps.
 const MAX_MEDIA: u64 = 16 << 30;
 
@@ -58,6 +61,11 @@ fn main() -> ExitCode {
         }
     }
     let key = std::env::var("FILMCRAFT_COLLAB_KEY").ok().filter(|k| !k.is_empty());
+    if key.is_none() && filmcraft_collab::room::open_to_others(&bind) {
+        // without a key, whoever reaches the port reads and changes the project and its media
+        eprintln!("filmcraft-relay: {bind} is reachable from other machines: set FILMCRAFT_COLLAB_KEY to a room key first");
+        return ExitCode::from(2);
+    }
     let listener = match TcpListener::bind((bind.as_str(), port)) {
         Ok(l) => l,
         Err(e) => {
@@ -68,7 +76,12 @@ fn main() -> ExitCode {
     eprintln!("filmcraft-relay: room open on {bind}:{port}{}", if key.is_some() { " (key required)" } else { " (no key)" });
     let (tx, rx) = channel();
     let store = Store { dir: std::env::temp_dir().join(format!("filmcraft-relay-{}", std::process::id())), key: key.clone() };
-    if let Err(e) = std::fs::create_dir_all(&store.dir) {
+    // the project's media, for the people in the room only: not for the machine's other accounts
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    if let Err(e) = private.create(&store.dir) {
         eprintln!("filmcraft-relay: {}: {e}", store.dir.display());
         return ExitCode::FAILURE;
     }
@@ -105,9 +118,11 @@ fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
     for (id, stream) in listener.incoming().flatten().enumerate() {
         let id = id as u64;
         let _ = stream.set_nodelay(true);
+        // someone who stopped reading is let go, not waited for: the room serves everyone from one loop
+        let _ = stream.set_write_timeout(Some(SLOW_PEER));
         let Ok(mut out) = stream.try_clone() else { continue };
         let (tx, store) = (tx.clone(), store.clone());
-        std::thread::spawn(move || {
+        let serving = std::thread::Builder::new().name(format!("connection-{id}")).spawn(move || {
             let mut reader = BufReader::new(stream);
             let mut first = true;
             loop {
@@ -141,6 +156,10 @@ fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
                 let _ = tx.send(Event::Closed(id));
             }
         });
+        if let Err(e) = serving {
+            // too many connections for this machine: this one is dropped, the room goes on
+            eprintln!("connection {id} not served: {e}");
+        }
     }
 }
 
@@ -259,10 +278,36 @@ fn route(conns: &mut HashMap<u64, Conn>, out: Vec<(To, ServerMsg)>) {
     }
 }
 
-/// A connection that cannot be written to is closed by its reader thread.
-fn send(out: &mut TcpStream, msg: &ServerMsg) {
-    if let Ok(mut line) = serde_json::to_string(msg) {
-        line.push('\n');
-        let _ = out.write_all(line.as_bytes());
+/// Whether the message went out whole. A connection that takes none of it within [`SLOW_PEER`], or
+/// is gone, is shut: a line cut short would garble everything after it, and shutting it ends its
+/// reader thread, which is what takes the person out of the room.
+fn send(out: &mut TcpStream, msg: &ServerMsg) -> bool {
+    let Ok(mut line) = serde_json::to_string(msg) else { return true };
+    line.push('\n');
+    let sent = out.write_all(line.as_bytes()).is_ok();
+    if !sent {
+        let _ = out.shutdown(Shutdown::Both);
+    }
+    sent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn someone_who_stops_reading_is_let_go_instead_of_holding_the_room() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut idle = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut out, _) = listener.accept().unwrap();
+        out.set_write_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        let msg = ServerMsg::Presence { site: 1, data: serde_json::json!({"note": "x".repeat(60_000)}) };
+        // `idle` reads nothing: once the buffers between the two are full, a send gives up
+        let sends = (0..10_000).take_while(|_| send(&mut out, &msg)).count();
+        assert!(sends < 10_000, "a send to someone who never reads comes back");
+        assert!(!send(&mut out, &msg), "and that connection is shut");
+        // its other end reads what did arrive, then the end
+        let mut rest = Vec::new();
+        idle.read_to_end(&mut rest).unwrap();
     }
 }
