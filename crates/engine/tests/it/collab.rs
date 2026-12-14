@@ -1,7 +1,7 @@
 //! Live collaboration between sessions: a room in memory, real projects, real commands.
 
 use filmcraft_collab::{ClientMsg, Room, To, doc};
-use filmcraft_engine::collab::{Link, MediaDone, MediaJob, MediaLink};
+use filmcraft_engine::collab::{Link, LinkEvent, MediaDone, MediaJob, MediaLink};
 use filmcraft_engine::{Event, Session};
 use filmcraft_project::{ClipId, TrackId};
 use filmcraft_time::Tick;
@@ -13,7 +13,9 @@ struct Peer {
     site: u32,
     /// What the session sent and the room has not read yet.
     sent: Receiver<String>,
-    inbox: Sender<String>,
+    inbox: Sender<LinkEvent>,
+    /// Its connection is lost: nothing travels either way.
+    away: bool,
     /// The media transfers the session asks its host for, and where the host answers.
     jobs: Receiver<MediaJob>,
     done: Sender<MediaDone>,
@@ -53,7 +55,7 @@ impl Net {
         s.collab_start(Link { send: Box::new(move |line| to_room.send(line).is_ok()), recv, media }, name, None, host).unwrap();
         let hello: ClientMsg = serde_json::from_str(&sent.recv().unwrap()).unwrap();
         let (site, out) = self.room.join(hello).unwrap();
-        self.peers.push(Peer { s, site, sent, inbox, jobs, done });
+        self.peers.push(Peer { s, site, sent, inbox, away: false, jobs, done });
         self.deliver(out);
         self.settle();
     }
@@ -61,13 +63,13 @@ impl Net {
     fn deliver(&mut self, out: Vec<(To, filmcraft_collab::ServerMsg)>) {
         for (to, msg) in out {
             let line = serde_json::to_string(&msg).unwrap();
-            for p in &self.peers {
+            for p in self.peers.iter().filter(|p| !p.away) {
                 if match to {
                     To::All => true,
                     To::One(site) => p.site == site,
                     To::Others(site) => p.site != site,
                 } {
-                    p.inbox.send(line.clone()).unwrap();
+                    p.inbox.send(LinkEvent::Line(line.clone())).unwrap();
                 }
             }
         }
@@ -80,8 +82,20 @@ impl Net {
             for i in 0..self.peers.len() {
                 self.peers[i].s.collab_pump();
                 while let Ok(line) = self.peers[i].sent.try_recv() {
+                    // what is sent on a lost connection arrives nowhere
+                    if self.peers[i].away {
+                        continue;
+                    }
                     moved = true;
-                    let out = self.room.handle(self.peers[i].site, serde_json::from_str(&line).unwrap());
+                    let out = match serde_json::from_str(&line).unwrap() {
+                        // a new connection: the room knows this person by a new site
+                        hello @ ClientMsg::Hello { .. } => {
+                            let (site, out) = self.room.join(hello).unwrap();
+                            self.peers[i].site = site;
+                            out
+                        }
+                        msg => self.room.handle(self.peers[i].site, msg),
+                    };
                     self.deliver(out);
                 }
             }
@@ -91,6 +105,33 @@ impl Net {
             }
         }
         panic!("the room never settles");
+    }
+
+    /// Peer `i` loses its connection. What it has sent reaches the room first when `heard`, and
+    /// the others, but no answer reaches it. The room hears it left.
+    fn cut(&mut self, i: usize, heard: bool) {
+        self.peers[i].s.collab_pump();
+        self.peers[i].away = !heard;
+        while let Ok(line) = self.peers[i].sent.try_recv() {
+            if heard {
+                let out = self.room.handle(self.peers[i].site, serde_json::from_str(&line).unwrap());
+                self.peers[i].away = true;
+                self.deliver(out);
+                self.peers[i].away = false;
+            }
+        }
+        self.peers[i].away = true;
+        let out = self.room.leave(self.peers[i].site);
+        self.deliver(out);
+        self.peers[i].inbox.send(LinkEvent::Down).unwrap();
+        self.settle();
+    }
+
+    /// Peer `i` has a connection again.
+    fn back(&mut self, i: usize) {
+        self.peers[i].away = false;
+        self.peers[i].inbox.send(LinkEvent::Up).unwrap();
+        self.settle();
     }
 
     fn a(&mut self) -> &mut Session {
@@ -341,6 +382,145 @@ fn an_edit_that_would_change_a_clip_someone_holds_is_refused_at_once_and_says_wh
     net.agree();
     assert!(place(net.b(), d.v2_clip, d.v3, seconds(5.0)).is_err());
     assert!(net.b().collab_refusal().unwrap().serial > refusal.serial);
+}
+
+fn pending(s: &mut Session) -> u64 {
+    s.execute("collab.status", json!({})).unwrap()["pending"].as_u64().unwrap()
+}
+
+#[test]
+fn whoever_loses_the_connection_goes_on_and_is_caught_up_when_it_is_back() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    let home = where_is(net.a(), d.a2_clip);
+    net.cut(1, false);
+    assert!(net.b().collab_offline() && !net.a().collab_offline());
+    assert_eq!(net.a().collab_peers().len(), 0, "for A, B has left");
+
+    // each goes on: A in the room, B with nobody to tell
+    place(net.a(), d.v1_clip, d.v3, seconds(20.0)).unwrap();
+    place(net.b(), d.a2_clip, d.a3, seconds(12.0)).unwrap();
+    net.settle();
+    assert_eq!(where_is(net.b(), d.a2_clip), Some((d.a3, seconds(12.0))), "B's edit stands at B's");
+    assert_eq!(where_is(net.a(), d.a2_clip), home, "and has not reached A");
+    assert_eq!(pending(net.b()), 1);
+
+    let steps = net.b().history.undo.len();
+    net.back(1);
+    assert!(!net.b().collab_offline());
+    net.agree();
+    assert_eq!(where_is(net.a(), d.a2_clip), Some((d.a3, seconds(12.0))));
+    assert_eq!(where_is(net.b(), d.v1_clip), Some((d.v3, seconds(20.0))));
+    assert_eq!(net.a().collab_peers().len(), 1, "B is in the room again");
+
+    // B's undo history is as it was: it takes back B's edit and leaves the one A made meanwhile
+    assert_eq!(net.b().history.undo.len(), steps);
+    net.b().execute("edit.undo", json!({})).unwrap();
+    net.settle();
+    net.agree();
+    assert_eq!(where_is(net.a(), d.a2_clip), home);
+    assert_eq!(where_is(net.a(), d.v1_clip), Some((d.v3, seconds(20.0))));
+}
+
+#[test]
+fn a_change_the_room_had_when_the_connection_went_is_not_made_twice() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    place(net.b(), d.v2_clip, d.v3, seconds(5.0)).unwrap();
+    // the room orders it and tells A; B never hears
+    net.cut(1, true);
+    let ordered = net.room.seq();
+    assert_eq!(where_is(net.a(), d.v2_clip), Some((d.v3, seconds(5.0))));
+    assert_eq!(pending(net.b()), 1, "B still waits for the room's word on it");
+
+    net.back(1);
+    net.agree();
+    assert_eq!(pending(net.b()), 0);
+    assert_eq!(net.room.seq(), ordered, "B learned its change was ordered and did not send it again");
+}
+
+#[test]
+fn a_room_that_no_longer_has_what_was_missed_sends_the_whole_project() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    net.room.remember(1);
+    place(net.b(), d.a2_clip, d.a3, seconds(3.0)).unwrap();
+    net.settle();
+    net.cut(1, false);
+    place(net.a(), d.v1_clip, d.v3, seconds(20.0)).unwrap();
+    place(net.a(), d.v2_clip, d.v3, seconds(5.0)).unwrap();
+    place(net.b(), d.a2_clip, d.a3, seconds(12.0)).unwrap();
+    net.settle();
+
+    net.back(1);
+    net.agree();
+    assert_eq!(where_is(net.b(), d.v1_clip), Some((d.v3, seconds(20.0))));
+    assert_eq!(where_is(net.b(), d.v2_clip), Some((d.v3, seconds(5.0))));
+    assert_eq!(where_is(net.a(), d.a2_clip), Some((d.a3, seconds(12.0))), "what B did meanwhile is sent on top");
+    // Which of A's changes an undo step of B's holds is no longer known: restoring one could take A's back.
+    assert!(!net.b().history.can_undo());
+}
+
+#[test]
+fn a_room_everyone_lost_starts_again_from_whoever_comes_back_first() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    let before: Vec<u32> = net.peers.iter().map(|p| p.site).collect();
+    net.cut(0, false);
+    net.cut(1, false);
+    place(net.a(), d.v1_clip, d.v3, seconds(20.0)).unwrap();
+    place(net.b(), d.a2_clip, d.a3, seconds(12.0)).unwrap();
+    // the room is gone with what it knew, and another one is opened at its address
+    net.room = Room::new(None);
+
+    net.back(0);
+    assert!(!net.a().collab_offline());
+    assert_eq!(pending(net.a()), 0, "the room started from A's project, A's edit included");
+    net.back(1);
+    net.agree();
+    assert_eq!(where_is(net.b(), d.v1_clip), Some((d.v3, seconds(20.0))));
+    assert_eq!(where_is(net.a(), d.a2_clip), Some((d.a3, seconds(12.0))));
+
+    // Nobody is given the id range of someone who was in the room before: an id made there may still be on its way.
+    net.add(Session::default(), "C", false);
+    let mut now: Vec<u32> = net.peers.iter().map(|p| p.site).collect();
+    assert!(now.iter().all(|site| before.iter().all(|old| site > old)), "{now:?} after {before:?}");
+    now.dedup();
+    assert_eq!(now.len(), 3);
+    net.agree();
+}
+
+#[test]
+fn a_project_that_was_shared_before_can_be_shared_again() {
+    let mut net = Net::pair();
+    // B's ids come from B's range; the project B has now is one that was shared
+    net.b().execute("markers.add", json!({})).unwrap();
+    net.settle();
+    let was_shared = (*net.b().project).clone();
+    let highest = was_shared.max_id();
+    assert!(highest >= doc::site_base(net.peers[1].site), "the project has an id from B's range");
+
+    let mut again = Net { room: Room::new(None), peers: Vec::new() };
+    let mut host = Session::default();
+    host.execute("file.openDemoProject", json!({})).unwrap();
+    host.project = std::sync::Arc::new(was_shared);
+    again.add(host, "A", true);
+    again.add(Session::default(), "B", false);
+    assert!(again.peers.iter().all(|p| doc::site_base(p.site) > highest), "everyone's ids start above the ones the project has");
+    again.agree();
+}
+
+#[test]
+fn what_someone_held_is_free_while_they_are_away_and_theirs_when_they_are_back() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    select(net.b(), &[d.v2_clip]);
+    net.settle();
+    assert_eq!(net.a().collab_holder(d.v2_clip), Some(net.peers[1].site));
+    net.cut(1, false);
+    assert_eq!(net.a().collab_holder(d.v2_clip), None);
+    net.back(1);
+    assert_eq!(net.a().collab_holder(d.v2_clip), Some(net.peers[1].site), "B still has it selected");
 }
 
 #[test]

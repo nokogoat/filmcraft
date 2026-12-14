@@ -1,7 +1,7 @@
 //! Patches and replicas on plain documents (the engine's tests cover real projects).
 
 use filmcraft_collab::patch::{apply, diff};
-use filmcraft_collab::{Client, ClientMsg, Op, ServerMsg};
+use filmcraft_collab::{Client, ClientMsg, Op, Ordered, ServerMsg};
 use serde_json::{Value, json};
 
 fn doc() -> Value {
@@ -147,6 +147,30 @@ fn a_refused_change_leaves_the_replica_on_the_confirmed_document() {
 fn a_replica_that_misses_a_change_stops_following() {
     let mut p = Pair::new();
     assert!(p.a.remote(&ServerMsg::Op { seq: 2, site: 2, id: 1, patch: vec![] }).is_err());
+}
+
+#[test]
+fn a_replica_that_comes_back_sends_again_only_what_the_room_never_had() {
+    let mut a = Client::new(1, doc(), 0);
+    let (mut first, mut both) = (doc(), doc());
+    item(&mut first, 0, 0)["duration"] = json!(3);
+    item(&mut both, 0, 0)["duration"] = json!(3);
+    item(&mut both, 0, 2)["start"] = json!(30);
+    let ClientMsg::Op { id, patch } = a.local(&first).msg.unwrap() else { panic!() };
+    let second = a.local(&both).msg.unwrap();
+    // The connection goes. The room had the first change and ordered it, then one of somebody else's.
+    let mut theirs = doc();
+    item(&mut theirs, 0, 1)["duration"] = json!(1);
+    let missed = [Ordered { seq: 1, site: 1, id, patch }, Ordered { seq: 2, site: 2, id: 1, patch: diff(&doc(), &theirs, &[]) }];
+    // back in the room, as someone new to it
+    assert!(a.caught_up(7, &missed).unwrap());
+    assert_eq!((a.site, a.seq), (7, 2));
+    assert_eq!(a.unordered(), vec![second], "the change the room ordered under the old site is not sent again");
+    let mut all = both;
+    item(&mut all, 0, 1)["duration"] = json!(1);
+    assert_eq!(a.visible(), &all);
+    // a gap in what the room sends is not followed
+    assert!(Client::new(1, doc(), 0).caught_up(7, &missed[1..]).is_err());
 }
 
 #[test]

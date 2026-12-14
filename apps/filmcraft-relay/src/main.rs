@@ -3,7 +3,8 @@
 //! One process is one room and one document. The first person offers the project
 //! (`filmcraft --collab-host`), the others join it (`filmcraft --collab-join`). The relay puts
 //! their changes in one order, refuses a change that would break the project, and hands the
-//! current project to whoever joins. When the last person leaves, the room is empty again.
+//! current project to whoever joins. When the last person leaves, the room keeps the project a
+//! while for whoever lost the connection and comes back, then it is empty again.
 //!
 //! It is also the room's media store: a connection whose first line is a `put` or a `get` carries
 //! one media file, so people who lack a file of the project fetch it from here.
@@ -30,6 +31,14 @@ const NOBODY_CAME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// How long a write to one connection may make no progress.
 const SLOW_PEER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a connection may send nothing. A person in the room sends a line every few seconds to say
+/// the connection is alive; one that went away without closing is let go, and what they held is free.
+const SILENT_PEER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a room everyone has left keeps its document and media files, for whoever lost the connection
+/// and comes back. `FILMCRAFT_RELAY_LINGER` (seconds) says otherwise.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// The largest media file the store keeps.
 const MAX_MEDIA: u64 = 16 << 30;
@@ -98,35 +107,64 @@ fn main() -> ExitCode {
     let accepting = store.clone();
     std::thread::spawn(move || accept(&listener, &tx, &accepting));
 
+    let linger = std::env::var("FILMCRAFT_RELAY_LINGER").ok().and_then(|v| v.parse().ok()).map_or(LINGER, std::time::Duration::from_secs);
     let mut room = Room::new(key.clone());
     let mut conns: HashMap<u64, Conn> = HashMap::new();
+    // since when everyone has been gone from a room that had a document
+    let mut left: Option<std::time::Instant> = None;
     loop {
-        // a room opened for one session does not wait forever for its first person
-        let event = match once && room.peers() == 0 {
-            true => rx.recv_timeout(NOBODY_CAME).ok(),
-            false => rx.recv().ok(),
-        };
-        let Some(event) = event else {
-            eprintln!("nobody is in the room: it closes");
-            break;
+        if room.peers() > 0 {
+            left = None;
+        }
+        let event = match (left, once && room.peers() == 0) {
+            (Some(since), _) => match rx.recv_timeout(linger.saturating_sub(since.elapsed())) {
+                Ok(event) => event,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("nobody came back: the room's document and media files are dropped");
+                    store.empty();
+                    room = Room::new(key.clone());
+                    left = None;
+                    if once {
+                        break;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            // a room opened for one session does not wait forever for its first person
+            (None, true) => match rx.recv_timeout(NOBODY_CAME) {
+                Ok(event) => event,
+                Err(_) => {
+                    eprintln!("nobody is in the room: it closes");
+                    break;
+                }
+            },
+            (None, false) => match rx.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
         };
         match event {
             Event::Open(id, out) => {
                 conns.insert(id, Conn { out, site: None });
             }
-            Event::Line(id, line) => on_line(&mut room, &mut conns, id, &line),
+            Event::Line(id, line) => {
+                let was = room.id();
+                on_line(&mut room, &mut conns, id, &line);
+                // someone opened the room anew with a document of theirs: the files of the one before are not its files
+                if room.id() != was {
+                    eprintln!("the room starts again from a new document: the media files of the one before are dropped");
+                    store.empty();
+                }
+            }
             Event::Closed(id) => {
                 if let Some(site) = conns.remove(&id).and_then(|c| c.site) {
                     let out = room.leave(site);
                     route(&mut conns, out);
                     eprintln!("site {site} left ({} here)", room.peers());
                     if room.peers() == 0 {
-                        eprintln!("the room is empty: its document and media files are dropped");
-                        store.empty();
-                        room = Room::new(key.clone());
-                        if once {
-                            break;
-                        }
+                        eprintln!("the room is empty: it keeps its document for {} s, for whoever comes back", linger.as_secs());
+                        left = Some(std::time::Instant::now());
                     }
                 }
             }
@@ -142,6 +180,8 @@ fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
         let _ = stream.set_nodelay(true);
         // someone who stopped reading is let go, not waited for: the room serves everyone from one loop
         let _ = stream.set_write_timeout(Some(SLOW_PEER));
+        // nor is someone who went away without closing: reading ends, and the room hears they left
+        let _ = stream.set_read_timeout(Some(SILENT_PEER));
         let Ok(mut out) = stream.try_clone() else { continue };
         let (tx, store) = (tx.clone(), store.clone());
         let serving = std::thread::Builder::new().name(format!("connection-{id}")).spawn(move || {

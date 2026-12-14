@@ -19,6 +19,9 @@ limits are listed [below](#limits). Do not use it for work you cannot lose.
   land. The project changes when they drop it.
 - **The same media for everyone.** Whoever adds a file sends it to the room; the others fetch what
   they lack.
+- **A lost connection comes back by itself.** FilmCraft notices within a few seconds, says so over
+  the Timeline, and tries again for two minutes. Meanwhile you go on editing; your changes are
+  sent when the connection is back, on top of what the others did.
 
 ## Try it
 
@@ -42,8 +45,9 @@ what to do with unsaved changes of the project open there. From a terminal, `fil
 'filmcraft://192.168.1.20:9900#3f9c…'` does the same.
 
 The invitation is the address of the room and its key: anyone who has it can change the project.
-The room opened this way closes when everyone has left. The others must be able to reach the
-address in it, which is the case on the same network.
+The room opened this way closes a minute and a half after everyone has left: until then it keeps
+the project for whoever lost the connection. The others must be able to reach the address in it,
+which is the case on the same network.
 
 **Everyone needs the same version of FilmCraft** as whoever shared the project. The room refuses
 anyone else and says which version the project is shared from: two versions do not read a project
@@ -69,6 +73,12 @@ document and sends the difference, addressed by the id of each clip, track or ma
 (`filmcraft-relay`) puts every change in one order, refuses one that would break the project or
 touch a clip someone else holds, and sends it to everyone. Each person sees the confirmed document
 with their own unconfirmed changes on top.
+
+Each program sends the room a line every two seconds when it has nothing else to send, and the
+room answers: a connection that says nothing for eight seconds is lost, whether or not it closed.
+The room lets go of a connection that is silent for twenty. On a new connection the program says
+which room it was in and the last change it applied; the room it was in sends what it missed, and
+the program then sends again the changes the room never ordered.
 
 A room opened from Share Project writes what it does (who joins, each change it orders, each one
 it refuses and why) to `collab-room.log` in FilmCraft's `Logs` folder, on the computer that shared
@@ -102,9 +112,18 @@ Use it with people you trust, on a network you trust.
   port before giving the key, can slow it down or fill its disk. `filmcraft-relay` refuses to
   listen beyond this machine without a room key (`FILMCRAFT_COLLAB_KEY`).
 - A change that arrives from the room is checked less than a project file opened from disk.
-- The room keeps no history: when the last person leaves, the shared document is gone unless
-  someone saved it.
-- There is no reconnection: when the connection drops, collaboration stops for that person.
+- The room keeps the project in memory only: a minute and a half after the last person leaves, the
+  shared document is gone unless someone saved it.
+- Someone who comes back after a lost connection is someone new to the room: the others see them
+  leave and join, and what they held was free meanwhile. A change made without a connection is
+  sent later, so it can find the clip changed by someone else: the room refuses it then, as it
+  refuses any change, and the Timeline says so.
+- The room remembers the latest 4096 changes. Someone who missed more, or who comes back to a room
+  that had to be opened again, is sent the whole project: their unsent changes go on top of it and
+  their undo history is emptied. A room that is gone is opened again only by the program that
+  opened it, and starts from the project that program has.
+- After two minutes without a connection, collaboration stops for that person; the project stays
+  open as it is there.
 - A list of effects, of keyframes or of a bin's children is sent whole: when two people change the
   same list at once, the later change replaces the earlier one.
 - Sharing media files has been tried with small files, on one machine.

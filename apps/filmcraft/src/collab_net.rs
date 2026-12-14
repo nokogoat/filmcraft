@@ -5,50 +5,60 @@
 
 use crate::args::Collab;
 use filmcraft_engine::Session;
-use filmcraft_engine::collab::{Link, MediaDone, MediaJob, MediaLink};
+use filmcraft_engine::collab::{Link, LinkEvent, MediaDone, MediaJob, MediaLink};
 use filmcraft_engine::relink::{FINGERPRINT_SPAN, fingerprint};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::io::{Seek, SeekFrom};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// A line longer than this is not a message of ours (the largest is a whole project).
 const MAX_LINE: u64 = 256 << 20;
 
+/// How long nothing is sent before a line goes to the room only to say the connection is alive.
+const PING_EVERY: Duration = Duration::from_secs(2);
+/// How long the room may say nothing (it answers every ping) before the connection counts as lost.
+const SILENT: Duration = Duration::from_secs(8);
+/// The size past which the room's log starts over instead of growing.
+const ROOM_LOG_STARTS_OVER: u64 = 4 << 20;
+
+/// How long a lost connection is tried again before collaboration stops.
+const GIVE_UP: Duration = Duration::from_secs(120);
+/// The wait before the first try and the longest one between two tries: each try doubles it.
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_LAST: Duration = Duration::from_secs(5);
+/// A connection that lasted this long was one: the next time it is lost, the count starts over.
+const LASTED: Duration = Duration::from_secs(10);
+
+/// The room this program opened for the project it shares. Should it be gone when the connection is
+/// lost, it is opened again, and it starts from the document this program has.
+struct OwnRoom {
+    /// The address the others were given.
+    relay: String,
+    key: Option<String>,
+    cache: PathBuf,
+}
+
 /// `cache` is where media files fetched from the room are kept on this machine.
 pub fn start(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache: PathBuf) -> Result<(), String> {
+    start_with(session, collab, ctx, cache, None)
+}
+
+fn start_with(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache: PathBuf, own: Option<OwnRoom>) -> Result<(), String> {
     let stream = TcpStream::connect(&collab.relay).map_err(|e| format!("{}: {e}", collab.relay))?;
-    // small messages, sent as they come
-    let _ = stream.set_nodelay(true);
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let (tx, recv) = std::sync::mpsc::channel();
-    let wake = ctx.clone();
+    let (events, recv) = std::sync::mpsc::channel();
+    let (lines, outgoing) = std::sync::mpsc::channel();
+    let (relay, wake) = (collab.relay.clone(), ctx.clone());
     std::thread::Builder::new()
-        .name("collab-reader".into())
-        .spawn(move || {
-            loop {
-                let mut line = String::new();
-                match (&mut reader).take(MAX_LINE).read_line(&mut line) {
-                    Ok(n) if n > 0 && line.ends_with('\n') => {
-                        if tx.send(line).is_err() {
-                            return;
-                        }
-                        wake.request_repaint();
-                    }
-                    // closed, failed or not ours: dropping `tx` tells the session
-                    _ => {
-                        wake.request_repaint();
-                        return;
-                    }
-                }
-            }
-        })
+        .name("collab-link".into())
+        .spawn(move || keep_connected(stream, &relay, own.as_ref(), &events, &outgoing, &wake))
         .map_err(|e| e.to_string())?;
-    let mut out = stream;
-    let send = move |mut line: String| {
-        line.push('\n');
-        out.write_all(line.as_bytes()).is_ok()
-    };
+    // `false` once the thread above has given the connection up
+    let send = move |line: String| lines.send(line).is_ok();
     let name = collab.name.clone().or_else(|| std::env::var("USER").ok()).or_else(|| std::env::var("USERNAME").ok()).unwrap_or_else(|| "Someone".into());
     let key = collab.key.clone().or_else(|| std::env::var("FILMCRAFT_COLLAB_KEY").ok()).filter(|k| !k.is_empty());
     // Media files travel on connections of their own, one at a time, off the UI thread.
@@ -72,6 +82,149 @@ pub fn start(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache:
     session.collab_start(Link { send: Box::new(send), recv, media }, &name, key, collab.host)
 }
 
+/// What comes from the room, stamped: `heard` is when the last byte arrived, in milliseconds since `since`.
+struct Stamped {
+    from: TcpStream,
+    since: Instant,
+    heard: Arc<AtomicU64>,
+}
+
+impl Read for Stamped {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(buf)?;
+        if n > 0 {
+            self.heard.store(u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
+/// Pass the room's lines on until the connection ends. The answers to pings stop here.
+fn read_lines(from: Stamped, events: &Sender<LinkEvent>, wake: &egui::Context) {
+    let pong = filmcraft_engine::collab::pong_line();
+    let mut reader = BufReader::new(from);
+    loop {
+        let mut line = String::new();
+        match (&mut reader).take(MAX_LINE).read_line(&mut line) {
+            Ok(n) if n > 0 && line.ends_with('\n') => {
+                if line.trim_end() == pong {
+                    continue;
+                }
+                if events.send(LinkEvent::Line(line)).is_err() {
+                    return;
+                }
+                wake.request_repaint();
+            }
+            // closed, failed or not ours
+            _ => return,
+        }
+    }
+}
+
+/// One connection to the room at a time, for as long as the session wants one. Lines to send come
+/// from `outgoing`; the room's lines and what becomes of the connection go to `events`, in the order
+/// it happens. A connection is lost when it closes, when a write fails or when the room has said
+/// nothing for [`SILENT`]; another is tried for [`GIVE_UP`], then `events` is dropped: collaboration stops.
+fn keep_connected(mut stream: TcpStream, relay: &str, own: Option<&OwnRoom>, events: &Sender<LinkEvent>, outgoing: &Receiver<String>, wake: &egui::Context) {
+    let ping = filmcraft_engine::collab::ping_line();
+    // the first connection opens with the session's `Hello`, like each one after it
+    let mut greeted = false;
+    // Since when there has been no connection that lasted, and how long to wait before the next try. A connection
+    // that is made and lost at once (a network that accepts and then drops) counts as none.
+    let (mut lost, mut wait): (Option<Instant>, Duration) = (None, RETRY_FIRST);
+    loop {
+        // small messages, sent as they come
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(SILENT));
+        let (since, heard) = (Instant::now(), Arc::new(AtomicU64::new(0)));
+        let reader = stream.try_clone().ok().and_then(|from| {
+            let (from, events, wake) = (Stamped { from, since, heard: heard.clone() }, events.clone(), wake.clone());
+            std::thread::Builder::new().name("collab-reader".into()).spawn(move || read_lines(from, &events, &wake)).ok()
+        });
+        let mut said = Instant::now();
+        let let_go = loop {
+            let silent = since.elapsed().saturating_sub(Duration::from_millis(heard.load(Ordering::Relaxed)));
+            if reader.as_ref().is_none_or(std::thread::JoinHandle::is_finished) || silent > SILENT {
+                break false;
+            }
+            match outgoing.recv_timeout(Duration::from_millis(200)) {
+                // A line written before the session knew of the new connection belongs to the old one: the session
+                // says again what matters, after its `Hello`.
+                Ok(line) if !greeted && !filmcraft_engine::collab::is_hello(&line) => {}
+                Ok(mut line) => {
+                    greeted = true;
+                    line.push('\n');
+                    if stream.write_all(line.as_bytes()).is_err() {
+                        break false;
+                    }
+                    said = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break true,
+            }
+            if greeted && said.elapsed() >= PING_EVERY {
+                if stream.write_all(format!("{ping}\n").as_bytes()).is_err() {
+                    break false;
+                }
+                said = Instant::now();
+            }
+        };
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        // every line of this connection is passed on before the session hears it is lost
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+        if let_go || events.send(LinkEvent::Down).is_err() {
+            return;
+        }
+        wake.request_repaint();
+        log::warn!("collaboration: the connection to the room at {relay} is lost; trying again");
+        if since.elapsed() > LASTED {
+            (lost, wait) = (None, RETRY_FIRST);
+        }
+        let lost = *lost.get_or_insert_with(Instant::now);
+        stream = loop {
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(RETRY_LAST);
+            loop {
+                match outgoing.try_recv() {
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if lost.elapsed() > GIVE_UP {
+                log::warn!("collaboration: no connection to the room at {relay} after {} s: giving up", GIVE_UP.as_secs());
+                wake.request_repaint();
+                return;
+            }
+            if let Some(found) = dial(relay) {
+                break found;
+            }
+            // the room this program opened is gone: open it again
+            if let Some(own) = own
+                && let Ok(mut room) = open_room(&own.relay, own.key.as_deref(), &own.cache)
+            {
+                log::info!("collaboration: the room at {} was gone and is opened again", own.relay);
+                let _ = std::thread::Builder::new().name("collab-room".into()).spawn(move || drop(room.wait()));
+                wait = Duration::from_millis(100);
+            }
+        };
+        greeted = false;
+        log::info!("collaboration: connected to the room at {relay} again");
+        if events.send(LinkEvent::Up).is_err() {
+            return;
+        }
+        wake.request_repaint();
+    }
+}
+
+/// A connection to `relay`, when it answers soon.
+fn dial(relay: &str) -> Option<TcpStream> {
+    use std::net::ToSocketAddrs;
+    relay.to_socket_addrs().ok()?.find_map(|address| TcpStream::connect_timeout(&address, ROOM_ANSWERS_IN).ok())
+}
+
 /// What File ▸ Share Project… and File ▸ Join a Project… need from the program: this computer's
 /// address, a new room key, and the connection itself. `cache` as for [`start`].
 pub fn host(cache: PathBuf) -> filmcraft_ui_egui::CollabHost {
@@ -84,10 +237,18 @@ pub fn host(cache: PathBuf) -> filmcraft_ui_egui::CollabHost {
 
 fn connect(session: &mut Session, ctx: &egui::Context, request: &filmcraft_ui_egui::CollabRequest, cache: PathBuf) -> Result<(), String> {
     let name = Some(request.name.trim().to_string()).filter(|name| !name.is_empty());
-    let collab = Collab { relay: request.relay.clone(), host: request.host, name, key: request.key.clone() };
     // Sharing at an address where no room answers yet opens the room, when the address is this computer's.
     let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref(), &cache)?) } else { None };
-    match (start(session, &collab, ctx, cache), opened) {
+    // A room opened here is talked to here: whatever becomes of the network the others come by, this
+    // program keeps its room. The others are still given the address that was typed.
+    let (relay, own) = match (&opened, request.relay.rsplit_once(':')) {
+        (Some(_), Some((_, port))) => {
+            (format!("127.0.0.1:{port}"), Some(OwnRoom { relay: request.relay.clone(), key: request.key.clone(), cache: cache.clone() }))
+        }
+        _ => (request.relay.clone(), None),
+    };
+    let collab = Collab { relay, host: request.host, name, key: request.key.clone() };
+    match (start_with(session, &collab, ctx, cache, own), opened) {
         (Ok(()), Some(mut room)) => {
             // The room goes on while people are in it, and ends by itself (`--once`): the others
             // keep working if this program closes first. Waiting for it here only reaps it.
@@ -144,9 +305,14 @@ fn open_room(relay: &str, key: Option<&str>, cache: &std::path::Path) -> Result<
     // every address of this computer: the one typed is the one the others are given
     command.args(["--port", port, "--bind", if loopback { "127.0.0.1" } else { "0.0.0.0" }, "--once"]);
     // What the room says (who joins, each change it orders, each one it refuses and why) is kept beside this
-    // program's own log, for when two people did not see the same thing. A room that cannot write it says nothing.
-    let said =
-        cache.parent().map(|data| data.join("Logs")).filter(|logs| logs.is_dir()).and_then(|logs| std::fs::File::create(logs.join("collab-room.log")).ok());
+    // program's own log, for when two people did not see the same thing. A room opened again writes after the one
+    // before it, whose last lines say how it ended. A room that cannot write there says nothing.
+    let said = cache.parent().map(|data| data.join("Logs")).filter(|logs| logs.is_dir()).and_then(|logs| {
+        let log = logs.join("collab-room.log");
+        // not without end: a log that has grown large starts over
+        let append = std::fs::metadata(&log).is_ok_and(|meta| meta.len() < ROOM_LOG_STARTS_OVER);
+        std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(log).ok()
+    });
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

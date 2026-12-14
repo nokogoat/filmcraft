@@ -25,7 +25,7 @@ fn window() -> (Driver, Asked) {
             if request.relay.starts_with("refused.example") {
                 return Err("No room answers at refused.example".into());
             }
-            let (to_session, recv) = std::sync::mpsc::channel::<String>();
+            let (to_session, recv) = std::sync::mpsc::channel::<filmcraft_engine::collab::LinkEvent>();
             rooms.push(to_session);
             session.collab_start(Link { send: Box::new(|_| true), recv, media: None }, &request.name, request.key.clone(), request.host)?;
             seen.lock().unwrap().push(request.clone());

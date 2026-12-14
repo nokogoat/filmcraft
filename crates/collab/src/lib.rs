@@ -26,4 +26,4 @@ pub use client::{Client, Local, Remote};
 pub use invite::Invite;
 pub use patch::{Op, Patch, Seg};
 pub use room::{Room, To};
-pub use wire::{ClientMsg, MediaInfo, PeerInfo, ServerMsg};
+pub use wire::{ClientMsg, MediaInfo, Ordered, PeerInfo, Resume, ServerMsg};

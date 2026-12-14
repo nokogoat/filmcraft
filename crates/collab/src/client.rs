@@ -2,7 +2,7 @@
 
 use crate::doc::LOCAL_KEYS;
 use crate::patch::{Patch, apply, diff};
-use crate::wire::{ClientMsg, ServerMsg};
+use crate::wire::{ClientMsg, Ordered, ServerMsg};
 use serde_json::Value;
 use std::collections::VecDeque;
 
@@ -20,6 +20,8 @@ pub struct Client {
     next_op: u64,
     /// Every change of the other sites, in order: what an undo snapshot taken earlier has missed.
     foreign: Vec<Patch>,
+    /// The sites this replica had before it lost a connection and came back: their changes are its own.
+    was: Vec<u32>,
 }
 
 /// What a local change produced.
@@ -43,7 +45,7 @@ pub struct Remote {
 
 impl Client {
     pub fn new(site: u32, doc: Value, seq: u64) -> Self {
-        Self { site, seq, visible: doc.clone(), confirmed: doc, pending: VecDeque::new(), next_op: 1, foreign: Vec::new() }
+        Self { site, seq, visible: doc.clone(), confirmed: doc, pending: VecDeque::new(), next_op: 1, foreign: Vec::new(), was: Vec::new() }
     }
 
     pub fn visible(&self) -> &Value {
@@ -52,6 +54,58 @@ impl Client {
 
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// The number the next local change gets.
+    pub fn next_op(&self) -> u64 {
+        self.next_op
+    }
+
+    /// The changes the room has not ordered, as messages, oldest first: what a replica sends again
+    /// when it is back in a room.
+    pub fn unordered(&self) -> Vec<ClientMsg> {
+        self.pending.iter().map(|(id, patch)| ClientMsg::Op { id: *id, patch: patch.clone() }).collect()
+    }
+
+    fn takes_site(&mut self, site: u32) {
+        if site != self.site {
+            self.was.push(self.site);
+            self.site = site;
+        }
+    }
+
+    /// Back in the room it was in, as `site`: `missed` is what the room ordered meanwhile. Its own
+    /// changes among them (the room had them before the connection went) leave `pending`; the
+    /// others stay, to be sent again. `Ok`: whether [`Self::visible`] changed.
+    pub fn caught_up(&mut self, site: u32, missed: &[Ordered]) -> Result<bool, String> {
+        self.takes_site(site);
+        let mut changed = false;
+        for op in missed {
+            let ordered = ServerMsg::Op { seq: op.seq, site: op.site, id: op.id, patch: op.patch.clone() };
+            changed |= self.remote(&ordered)?.changed;
+        }
+        Ok(changed)
+    }
+
+    /// Back in a room that no longer has what this replica missed, or in another room: its
+    /// document is `doc`, at `seq`. The pending changes stay on top, to be sent again; which of
+    /// the others' changes `doc` holds is no longer known ([`Self::foreign_len`] starts over).
+    pub fn starts_over(&mut self, site: u32, doc: Value, seq: u64) -> bool {
+        self.takes_site(site);
+        self.confirmed = doc;
+        self.seq = seq;
+        self.foreign.clear();
+        self.rebuild()
+    }
+
+    /// The room started from the document this replica offered (`offered`, made before its change
+    /// number `from_op`): that is the confirmed document, and only later changes are still pending.
+    pub fn hosts(&mut self, site: u32, offered: Value, from_op: u64, seq: u64) -> bool {
+        self.takes_site(site);
+        self.confirmed = offered;
+        self.seq = seq;
+        self.pending.retain(|(id, _)| *id >= from_op);
+        self.rebuild()
     }
 
     /// The other sites' changes from the `from`-th on (see [`Self::foreign_len`]).
@@ -86,7 +140,7 @@ impl Client {
                 }
                 self.seq = *seq;
                 apply(&mut self.confirmed, patch);
-                let mine = *site == self.site;
+                let mine = *site == self.site || self.was.contains(site);
                 // Our oldest pending change, ordered: `confirmed` caught up with what we show.
                 if mine && self.pending.front().is_some_and(|(p, _)| p == id) {
                     self.pending.pop_front();

@@ -2,9 +2,9 @@
 
 use crate::doc::check_doc;
 use crate::patch::apply;
-use crate::wire::{ClientMsg, MediaInfo, PeerInfo, ServerMsg};
+use crate::wire::{ClientMsg, MediaInfo, Ordered, PeerInfo, ServerMsg};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Who a message goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,10 +16,12 @@ pub enum To {
 
 pub type Out = Vec<(To, ServerMsg)>;
 
-#[derive(Default)]
 pub struct Room {
     /// What a `Hello` must carry, when the relay was started with one.
     pub key: Option<String>,
+    /// Tells this room from one opened later at the same address: a replica that comes back is
+    /// sent the changes it missed only by the room it was in.
+    id: u64,
     /// The program version of whoever opened the room: the one everybody in it runs.
     version: Option<String>,
     doc: Option<Value>,
@@ -32,6 +34,42 @@ pub struct Room {
     held: BTreeMap<u32, BTreeSet<u64>>,
     /// The media files in the store, by the path the project names them by.
     media: BTreeMap<String, MediaInfo>,
+    /// The latest changes, in order, for whoever lost the connection and comes back; each with the
+    /// size of its text.
+    log: VecDeque<(Ordered, usize)>,
+    log_bytes: usize,
+    remembers: usize,
+}
+
+/// The most changes a room keeps for whoever comes back, and the most text they take together. A replica that
+/// missed more is sent the whole document.
+pub const MAX_LOG: usize = 4096;
+pub const MAX_LOG_BYTES: usize = 16 << 20;
+
+/// No room hands out a site this high.
+const MAX_SITE: u32 = 1 << 24;
+
+/// A room that starts again from the document of someone who comes back skips this many sites past the
+/// ones they know of: people may have joined the room before after they lost it, and made ids there.
+const UNSEEN_SITES: u32 = 64;
+
+/// The highest site whose id range `doc` uses: an entity's `id`, the `next_id` counter, or a key that is a number.
+/// A room that starts from a document people already worked on hands out sites above it, so nobody is given
+/// a range some of whose ids are taken.
+fn highest_site(doc: &Value) -> u32 {
+    // a number too large to be an id of anyone's range (a key that is a time, say) is not one
+    let site = |id: u64| u32::try_from(id >> crate::doc::SITE_SHIFT).ok().filter(|site| *site < MAX_SITE).unwrap_or(0);
+    match doc {
+        Value::Array(list) => list.iter().map(highest_site).max().unwrap_or(0),
+        Value::Object(map) => {
+            let own = map.iter().filter_map(|(key, v)| {
+                let named = matches!(key.as_str(), "id" | "next_id").then(|| v.as_u64()).flatten();
+                named.or_else(|| key.parse::<u64>().ok()).map(site)
+            });
+            own.chain(map.values().map(highest_site)).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
 }
 
 /// The longest name a person is shown by to the others.
@@ -102,7 +140,48 @@ pub fn changed(before: &Value, after: &Value, ids: &BTreeSet<u64>) -> Option<u64
 
 impl Room {
     pub fn new(key: Option<String>) -> Self {
-        Self { key, ..Self::default() }
+        use std::hash::{BuildHasher, Hasher};
+        // the standard library seeds every `RandomState` from the system's random source
+        let id = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        Self {
+            key,
+            id,
+            version: None,
+            doc: None,
+            sound: false,
+            seq: 0,
+            last_site: 0,
+            peers: BTreeMap::new(),
+            held: BTreeMap::new(),
+            media: BTreeMap::new(),
+            log: VecDeque::new(),
+            log_bytes: 0,
+            remembers: MAX_LOG,
+        }
+    }
+
+    /// What tells this room from another one (see [`ServerMsg::Welcome`]).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Keep at most `changes` for whoever comes back (never more than [`MAX_LOG`]).
+    pub fn remember(&mut self, changes: usize) {
+        self.remembers = changes.min(MAX_LOG);
+        self.trim_log();
+    }
+
+    fn trim_log(&mut self) {
+        while self.log.len() > self.remembers || self.log_bytes > MAX_LOG_BYTES {
+            let Some((_, bytes)) = self.log.pop_front() else { break };
+            self.log_bytes -= bytes;
+        }
+    }
+
+    /// The changes ordered after `seq`, when the room still has every one of them.
+    fn since(&self, seq: u64) -> Option<Vec<Ordered>> {
+        let first = self.log.front().map_or(self.seq + 1, |(op, _)| op.seq);
+        (seq <= self.seq && first <= seq + 1).then(|| self.log.iter().filter(|(op, _)| op.seq > seq).map(|(op, _)| op.clone()).collect())
     }
 
     pub fn seq(&self) -> u64 {
@@ -119,13 +198,20 @@ impl Room {
 
     /// A connection's first message. `Ok`: its site and what to send; `Err`: why it is refused.
     pub fn join(&mut self, hello: ClientMsg) -> Result<(u32, Out), String> {
-        let ClientMsg::Hello { name, key, version, doc } = hello else {
+        let ClientMsg::Hello { name, key, version, doc, resume } = hello else {
             return Err("the first message must be `hello`".into());
         };
         if self.key.is_some() && self.key != key {
             return Err("wrong room key".into());
         }
-        let hosting = doc.is_some();
+        // Whoever opens a room that everyone has left starts it again from their document: what was left
+        // in it has nobody to speak for it.
+        if doc.is_some() && resume.is_none() && self.doc.is_some() && self.peers.is_empty() {
+            *self = Self { remembers: self.remembers, ..Self::new(self.key.take()) };
+        }
+        // A replica that comes back offers its document for a room that has none left; a room that has one keeps it.
+        let hosting = doc.is_some() && (resume.is_none() || self.doc.is_none());
+        let doc = doc.filter(|_| hosting);
         // Said to someone who has the key only. A change one version makes can be one another
         // version does not know, and the projects would drift apart without anyone seeing it.
         if !hosting && self.doc.is_some() && self.version != version {
@@ -141,20 +227,32 @@ impl Room {
             (Some(doc), None) => {
                 crate::doc::from_doc(&doc).map_err(|e| format!("the offered document is not a project: {e}"))?;
                 self.sound = check_doc(&doc).is_ok();
+                self.last_site = self.last_site.max(highest_site(&doc));
+                if let Some(was) = &resume {
+                    self.last_site = self.last_site.max(was.sites.min(MAX_SITE)).saturating_add(UNSEEN_SITES);
+                }
                 self.doc = Some(doc);
                 self.version = version;
             }
             (None, Some(_)) => {}
         }
         let name = shown_name(&name);
+        if let Some(was) = &resume {
+            self.last_site = self.last_site.max(was.sites.min(MAX_SITE));
+        }
+        if self.last_site + 1 >= MAX_SITE {
+            return Err("this room has had too many people in it".into());
+        }
         self.last_site += 1;
         let site = self.last_site;
         let peers = self.peers.iter().map(|(site, name)| PeerInfo { site: *site, name: name.clone() }).collect();
         self.peers.insert(site, name.clone());
-        let doc = if hosting { None } else { self.doc.clone() };
+        // who comes back to the room they were in is sent what they missed, when the room still has all of it
+        let missed = resume.filter(|r| !hosting && r.room == self.id).and_then(|r| self.since(r.seq));
+        let doc = if hosting || missed.is_some() { None } else { self.doc.clone() };
         let held = self.held.iter().map(|(site, ids)| (*site, ids.iter().copied().collect())).collect();
         let media = self.media.values().cloned().collect();
-        let welcome = ServerMsg::Welcome { site, seq: self.seq, doc, peers, held, media };
+        let welcome = ServerMsg::Welcome { site, seq: self.seq, room: self.id, doc, missed, peers, held, media };
         Ok((site, vec![(To::One(site), welcome), (To::Others(site), ServerMsg::Peer { site, name, joined: true })]))
     }
 
@@ -175,6 +273,10 @@ impl Room {
                     _ => {
                         self.doc = Some(next);
                         self.seq += 1;
+                        let bytes = serde_json::to_string(&patch).map_or(0, |text| text.len());
+                        self.log.push_back((Ordered { seq: self.seq, site, id, patch: patch.clone() }, bytes));
+                        self.log_bytes += bytes;
+                        self.trim_log();
                         vec![(To::All, ServerMsg::Op { seq: self.seq, site, id, patch })]
                     }
                 }
@@ -209,6 +311,7 @@ impl Room {
                 let known = self.media.entry(path.clone()).or_insert(MediaInfo { path, key, size }).clone();
                 vec![(To::All, ServerMsg::Media { path: known.path, key: known.key, size: known.size })]
             }
+            ClientMsg::Ping => vec![(To::One(site), ServerMsg::Pong)],
             ClientMsg::Hello { .. } => vec![(To::One(site), ServerMsg::Error { why: "already joined".into() })],
         }
     }

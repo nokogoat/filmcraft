@@ -97,6 +97,14 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
         painter.rect_stroke(at.shrink(1.0), 2.0, Stroke::new(2.0, color(app, site)), StrokeKind::Inside);
         tag(&name, color(app, site), at.min + egui::vec2(2.0, 2.0));
     }
+    // a line of text over the lanes, on the `line`-th row from their top
+    let notice = |text: String, back: Color32, line: u8| {
+        let text = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::BLACK);
+        let at = Pos2::new(lanes.center().x, lanes.top() + 6.0 + f32::from(line) * 30.0);
+        let rect = Align2::CENTER_TOP.anchor_size(at, text.size() + egui::vec2(16.0, 8.0));
+        painter.rect_filled(rect, 4.0, back);
+        painter.galley(rect.min + egui::vec2(8.0, 4.0), text, Color32::BLACK);
+    };
     if let Some(refusal) = &refusal {
         let (back, text) = match &refusal.by {
             Some((site, name)) => (color(app, *site), tlf!("{name} is working on a clip this would change: your change was not applied", name = name.as_str())),
@@ -105,10 +113,12 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
         if let Some(at) = refusal.clip.and_then(|clip| seq.find_item(clip)).and_then(|(track, item)| span(track.0, item.start, item.end())) {
             painter.rect_stroke(at, 2.0, Stroke::new(4.0, back), StrokeKind::Inside);
         }
-        let text = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::BLACK);
-        let notice = Align2::CENTER_TOP.anchor_size(Pos2::new(lanes.center().x, lanes.top() + 6.0), text.size() + egui::vec2(16.0, 8.0));
-        painter.rect_filled(notice, 4.0, back);
-        painter.galley(notice.min + egui::vec2(8.0, 4.0), text, Color32::BLACK);
+        notice(text, back, 1);
+    }
+    // No connection to the room for now: said for as long as it lasts, because what this person does meanwhile
+    // reaches nobody yet.
+    if app.session.collab_offline() {
+        notice(tl!("Connection lost: reconnecting… Your changes are kept and will be sent.").to_string(), ui.visuals().warn_fg_color, 0);
     }
     for (site, name, there) in &peers {
         let Some(there) = there.as_ref().filter(|p| p["seq"].as_u64() == Some(seq_id.0)) else { continue };

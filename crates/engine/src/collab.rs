@@ -11,23 +11,52 @@
 use crate::{Event, Session};
 pub use filmcraft_collab::invite::{self, Invite};
 use filmcraft_collab::patch::apply;
-use filmcraft_collab::{Client, ClientMsg, MediaInfo, ServerMsg, doc};
+use filmcraft_collab::{Client, ClientMsg, MediaInfo, Ordered, PeerInfo, Resume, ServerMsg, doc};
 use filmcraft_project::{ClipId, ItemId, MediaRef, Project};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
-/// The program's version, as a room compares it: everyone in a room runs the same one.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The program's version, as a room compares it: everyone in a room runs the same one. The part after
+/// `+` counts the changes to what a replica and a room say to each other, which a build between two
+/// releases can make.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+collab2");
 
 /// The connection to the room, as the host made it: one JSON line per message each way.
 pub struct Link {
-    /// Send a line; `false` when the connection is gone.
+    /// Send a line; `false` when the host has given the connection up.
     pub send: Box<dyn FnMut(String) -> bool + Send>,
-    pub recv: Receiver<String>,
+    /// What the room said and what became of the connection, in the order it happened. A host that
+    /// gives the connection up drops its end.
+    pub recv: Receiver<LinkEvent>,
     /// The host's file transfers with the room's media store (None: media is not shared).
     pub media: Option<MediaLink>,
+}
+
+/// The line a host sends when it has had nothing to send for a while, to learn that the connection
+/// still works: the room answers [`pong_line`]. Neither is a message for the session.
+pub fn ping_line() -> String {
+    serde_json::to_string(&ClientMsg::Ping).unwrap_or_default()
+}
+
+pub fn pong_line() -> String {
+    serde_json::to_string(&ServerMsg::Pong).unwrap_or_default()
+}
+
+/// `line` is the session's `Hello`: the first line of every connection.
+pub fn is_hello(line: &str) -> bool {
+    matches!(serde_json::from_str(line), Ok(ClientMsg::Hello { .. }))
+}
+
+pub enum LinkEvent {
+    /// A message of the room.
+    Line(String),
+    /// The connection is gone and the host is trying to make another. Nothing sent is delivered
+    /// until [`LinkEvent::Up`].
+    Down,
+    /// A new connection to the room is made: the next line sent is its first.
+    Up,
 }
 
 /// Media files travel outside the engine: it says which file to send or fetch, the host does it
@@ -74,10 +103,30 @@ enum State {
     Live(Client),
 }
 
+/// The connection of a replica that is in a room.
+enum Online {
+    Up,
+    /// Gone. Edits go on and wait in the replica.
+    Down,
+    /// Made again, and `Hello` is sent with where the replica was. It offered `offered`, its document
+    /// before its change number `from_op`, for a room that has none left.
+    Asked {
+        offered: Value,
+        from_op: u64,
+    },
+}
+
 pub struct Collab {
     link: Link,
     state: State,
+    online: Online,
     name: String,
+    /// The room's key, to say `Hello` again after a lost connection.
+    key: Option<String>,
+    /// The room this replica is in ([`ServerMsg::Welcome`]).
+    room: u64,
+    /// Where this person last said they are: told again to a room they come back to.
+    said: Option<Value>,
     /// The `document_epoch` collaboration belongs to: opening another project ends it.
     epoch: u64,
     /// The project last compared with the shared document (held, so its address stays its own).
@@ -122,8 +171,108 @@ fn address(p: &Arc<Project>) -> usize {
 
 impl Collab {
     fn send(&mut self, msg: &ClientMsg) -> Result<(), String> {
+        // Nothing but `Hello` goes out while the connection is away or not answered yet. The changes
+        // wait in the replica, and what is held and where this person is are said again once back.
+        if !matches!(self.online, Online::Up) && !matches!(msg, ClientMsg::Hello { .. }) {
+            return Ok(());
+        }
         let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         if (self.link.send)(line) { Ok(()) } else { Err("the connection to the room was lost".into()) }
+    }
+
+    /// The connection is gone; the host is making another.
+    fn went_down(&mut self, s: &mut Session) -> Result<(), String> {
+        if !matches!(self.state, State::Live(_)) {
+            return Err("the connection to the room was lost".into());
+        }
+        if matches!(self.online, Online::Up) {
+            let message = "Live collaboration: the connection is lost. Trying again; your changes are kept.".to_string();
+            log::warn!("collaboration: the connection to the room is lost");
+            s.log.push(crate::panels::Level::Warning, "collab", message.clone());
+            s.events.push(Event::Toast { message, error: true });
+        }
+        self.online = Online::Down;
+        // where the others were is no longer known
+        self.presence.clear();
+        Ok(())
+    }
+
+    /// A new connection is made: say who this is and where it was.
+    fn came_up(&mut self) -> Result<(), String> {
+        let State::Live(client) = &self.state else { return Ok(()) };
+        let sites = self.peers.keys().copied().max().unwrap_or(0).max(client.site);
+        let (offered, from_op, resume) = (client.visible().clone(), client.next_op(), Resume { room: self.room, seq: client.seq, sites });
+        let hello = ClientMsg::Hello {
+            name: self.name.clone(),
+            key: self.key.clone(),
+            version: Some(VERSION.to_string()),
+            doc: Some(offered.clone()),
+            resume: Some(resume),
+        };
+        self.online = Online::Asked { offered, from_op };
+        self.send(&hello)
+    }
+
+    /// The room's answer to a replica that came back.
+    fn back(
+        &mut self,
+        s: &mut Session,
+        (site, seq, room): (u32, u64, u64),
+        shared: Option<Value>,
+        missed: Option<Vec<Ordered>>,
+        (peers, held, media): (Vec<PeerInfo>, Vec<(u32, Vec<u64>)>, Vec<MediaInfo>),
+    ) -> Result<(), String> {
+        let Online::Asked { offered, from_op } = std::mem::replace(&mut self.online, Online::Up) else { return Ok(()) };
+        let State::Live(client) = &mut self.state else { return Ok(()) };
+        match (shared, missed) {
+            // the room it was in, which kept what it missed
+            (None, Some(missed)) => {
+                client.caught_up(site, &missed)?;
+                if client.seq != seq {
+                    return Err("the room did not send every change that was missed".into());
+                }
+            }
+            // a room that no longer has what was missed, or another room with a document of its own
+            (Some(shared), _) => {
+                doc::from_doc(&shared)?;
+                client.starts_over(site, shared, seq);
+                // which of the others' changes an undo step holds is no longer known: restoring one could take theirs back
+                s.history.undo.clear();
+                s.history.redo.clear();
+                s.history.merge_key = None;
+                self.tags.clear();
+            }
+            // a room nobody was left in: it started from the document offered
+            (None, None) => {
+                client.hosts(site, offered, from_op, seq);
+            }
+        }
+        self.room = room;
+        self.peers = peers.into_iter().map(|p| (p.site, p.name)).collect();
+        self.held = held.into_iter().map(|(site, ids)| (site, ids.into_iter().collect())).collect();
+        self.media = media.into_iter().map(|m| (m.path.clone(), m)).collect();
+        self.presence.clear();
+        // a transfer that failed while away is tried again, and a file this room's store lacks is sent
+        self.media_busy.clear();
+        self.media_seen = None;
+        // this person is someone new to the room: ids come from the new site's range
+        let base = doc::site_base(site);
+        if s.project.next_id < base {
+            Arc::make_mut(&mut s.project).next_id = base;
+        }
+        self.install(s)?;
+        let State::Live(client) = &self.state else { return Ok(()) };
+        let waiting = client.unordered();
+        log::info!("collaboration: connected again as site {site}, {} change(s) to send", waiting.len());
+        for msg in &waiting {
+            self.send(msg)?;
+        }
+        self.asked.clear();
+        if let Some(data) = self.said.clone() {
+            self.send(&ClientMsg::Presence { data })?;
+        }
+        s.toast("Live collaboration: connected again");
+        Ok(())
     }
 
     /// A project became the session's (called from `Session::bump`).
@@ -162,7 +311,15 @@ impl Collab {
         }
         loop {
             let line = match self.link.recv.try_recv() {
-                Ok(line) => line,
+                Ok(LinkEvent::Line(line)) => line,
+                Ok(LinkEvent::Down) => {
+                    self.went_down(s)?;
+                    continue;
+                }
+                Ok(LinkEvent::Up) => {
+                    self.came_up()?;
+                    continue;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err("the connection to the room was lost".into()),
             };
@@ -181,8 +338,12 @@ impl Collab {
 
     fn receive(&mut self, s: &mut Session, msg: ServerMsg) -> Result<(), String> {
         match msg {
-            ServerMsg::Welcome { site, seq, doc: shared, peers, held, media } => {
+            ServerMsg::Welcome { site, seq, room, doc: shared, missed, peers, held, media } => {
+                if matches!(self.online, Online::Asked { .. }) {
+                    return self.back(s, (site, seq, room), shared, missed, (peers, held, media));
+                }
                 let State::Joining { offered } = &mut self.state else { return Ok(()) };
+                self.room = room;
                 let base = doc::site_base(site);
                 let shared = match offered.take() {
                     // hosting: the room starts from what we offered; edits made since go out next
@@ -252,6 +413,7 @@ impl Collab {
                 self.media_seen = None;
             }
             ServerMsg::Error { why } => return Err(why),
+            ServerMsg::Pong => {}
         }
         Ok(())
     }
@@ -470,7 +632,9 @@ pub(crate) fn status(s: &Session) -> Value {
         State::Live(client) => {
             let held: BTreeMap<String, &BTreeSet<u64>> = c.held.iter().map(|(site, ids)| (site.to_string(), ids)).collect();
             let media: Vec<Value> = c.media.values().map(|m| json!({"path": m.path, "key": m.key, "size": m.size, "local": s.media.local(&m.path)})).collect();
-            json!({"state": "live", "name": c.name, "site": client.site, "seq": client.seq, "pending": client.pending(), "peers": peers, "held": held, "media": media})
+            // "reconnecting": in the room's document still, with no connection to the room for now
+            let state = if matches!(c.online, Online::Up) { "live" } else { "reconnecting" };
+            json!({"state": state, "name": c.name, "site": client.site, "seq": client.seq, "pending": client.pending(), "peers": peers, "held": held, "media": media})
         }
     }
 }
@@ -479,15 +643,17 @@ impl Session {
     /// Start collaborating over `link`: `host` offers the open project to an empty room, otherwise
     /// the room's document replaces the open project once the room answers.
     pub fn collab_start(&mut self, link: Link, name: &str, key: Option<String>, host: bool) -> Result<(), String> {
-        let offered = match host {
-            true if self.project.max_id() >= doc::site_base(1) => return Err("this project's ids are too large to share".into()),
-            true => Some(doc::to_doc(&self.project)?),
-            false => None,
-        };
+        // A project that was shared before has ids from the ranges of the people who were in that room:
+        // the room it opens now hands out ranges above them.
+        let offered = if host { Some(doc::to_doc(&self.project)?) } else { None };
         let mut collab = Collab {
             link,
             state: State::Joining { offered: offered.clone() },
+            online: Online::Up,
             name: name.to_string(),
+            key: key.clone(),
+            room: 0,
+            said: None,
             epoch: self.document_epoch,
             seen: self.project.clone(),
             tags: HashMap::new(),
@@ -502,7 +668,7 @@ impl Session {
             media_seen: None,
             media_mine: BTreeSet::new(),
         };
-        collab.send(&ClientMsg::Hello { name: name.to_string(), key, version: Some(VERSION.to_string()), doc: offered })?;
+        collab.send(&ClientMsg::Hello { name: name.to_string(), key, version: Some(VERSION.to_string()), doc: offered, resume: None })?;
         self.collab = Some(collab);
         Ok(())
     }
@@ -547,10 +713,17 @@ impl Session {
     pub fn collab_presence(&mut self, data: Value) {
         if let Some(c) = &mut self.collab
             && matches!(c.state, State::Live(_))
-            && c.send(&ClientMsg::Presence { data }).is_err()
         {
-            // the next pump reports the lost connection
+            c.said = Some(data.clone());
+            // a failure is the host giving the connection up: the next pump reports it
+            let _ = c.send(&ClientMsg::Presence { data });
         }
+    }
+
+    /// In a shared project whose connection to the room is lost for now: edits go on here and are
+    /// sent when it is back.
+    pub fn collab_offline(&self) -> bool {
+        matches!(&self.collab, Some(Collab { state: State::Live(_), online: Online::Down | Online::Asked { .. }, .. }))
     }
 
     /// Send what changed here, apply what changed elsewhere. Called after every command and once

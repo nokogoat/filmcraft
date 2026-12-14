@@ -3806,3 +3806,4 @@
 	Joining the shared project…	Connexion au projet partagé…
 	{name} is working on a clip this would change: your change was not applied	{name} travaille sur un clip que ce changement toucherait : votre changement n'a pas été appliqué
 	Someone else's change came first: yours was not applied	Le changement de quelqu'un d'autre est passé avant : le vôtre n'a pas été appliqué
+	Connection lost: reconnecting… Your changes are kept and will be sent.	Connexion perdue : reconnexion… Vos changements sont gardés et seront envoyés.
