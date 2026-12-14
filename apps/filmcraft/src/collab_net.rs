@@ -86,7 +86,7 @@ fn connect(session: &mut Session, ctx: &egui::Context, request: &filmcraft_ui_eg
     let name = Some(request.name.trim().to_string()).filter(|name| !name.is_empty());
     let collab = Collab { relay: request.relay.clone(), host: request.host, name, key: request.key.clone() };
     // Sharing at an address where no room answers yet opens the room, when the address is this computer's.
-    let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref())?) } else { None };
+    let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref(), &cache)?) } else { None };
     match (start(session, &collab, ctx, cache), opened) {
         (Ok(()), Some(mut room)) => {
             // The room goes on while people are in it, and ends by itself (`--once`): the others
@@ -124,7 +124,7 @@ fn is_this_computer(host: &str) -> bool {
 }
 
 /// Start `filmcraft-relay` (the program beside this one) for the room at `relay`, and wait until it listens.
-fn open_room(relay: &str, key: Option<&str>) -> Result<std::process::Child, String> {
+fn open_room(relay: &str, key: Option<&str>, cache: &std::path::Path) -> Result<std::process::Child, String> {
     let (host, port) = relay.rsplit_once(':').ok_or("a room's address ends with a port, like :9900")?;
     if !is_this_computer(host) {
         return Err(format!(
@@ -143,7 +143,14 @@ fn open_room(relay: &str, key: Option<&str>) -> Result<std::process::Child, Stri
     let mut command = std::process::Command::new(program);
     // every address of this computer: the one typed is the one the others are given
     command.args(["--port", port, "--bind", if loopback { "127.0.0.1" } else { "0.0.0.0" }, "--once"]);
-    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // What the room says (who joins, each change it orders, each one it refuses and why) is kept beside this
+    // program's own log, for when two people did not see the same thing. A room that cannot write it says nothing.
+    let said =
+        cache.parent().map(|data| data.join("Logs")).filter(|logs| logs.is_dir()).and_then(|logs| std::fs::File::create(logs.join("collab-room.log")).ok());
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(said.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
     match key {
         Some(key) => command.env("FILMCRAFT_COLLAB_KEY", key),
         None => command.env_remove("FILMCRAFT_COLLAB_KEY"),
@@ -317,11 +324,13 @@ mod tests {
         assert!(is_this_computer("127.0.0.1") && is_this_computer("localhost") && is_this_computer("[::1]"));
         // a documentation address, and a name that is someone else's
         assert!(!is_this_computer("192.0.2.1") && !is_this_computer("example.org"));
-        let refused = open_room("192.0.2.1:9900", Some("k")).map(|_| ()).unwrap_err();
+        // both are refused before a room starts: nothing is written
+        let nowhere = std::env::temp_dir().join("collab-media");
+        let refused = open_room("192.0.2.1:9900", Some("k"), &nowhere).map(|_| ()).unwrap_err();
         assert!(refused.contains("192.0.2.1:9900"), "{refused}");
         let local = local_address();
         assert!(is_this_computer(&local), "{local} is where the others reach this computer");
-        assert!(open_room(&format!("{local}:9900"), None).is_err() || local == "127.0.0.1", "a room others can reach needs a key");
+        assert!(open_room(&format!("{local}:9900"), None, &nowhere).is_err() || local == "127.0.0.1", "a room others can reach needs a key");
     }
 
     #[test]

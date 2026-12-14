@@ -88,6 +88,9 @@ pub struct Collab {
     presence: BTreeMap<u32, Value>,
     /// The clips each person holds (this one's included): nobody else may change them.
     held: BTreeMap<u32, BTreeSet<u64>>,
+    /// The last change of this person's that was not applied, and how many there were.
+    refused: Option<Refusal>,
+    refusals: u64,
     /// The clips this session last asked the room to hold: its selection.
     asked: Vec<u64>,
     /// The media files in the room's store, by the path the project names them by.
@@ -103,6 +106,16 @@ pub struct Collab {
     media_mine: BTreeSet<String>,
 }
 
+/// A change of this person's that was not applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    /// Counts up with every refusal: a new number is a new refusal.
+    pub serial: u64,
+    /// Who held the clip the change would have changed, and which clip, when that is why.
+    pub by: Option<(u32, String)>,
+    pub clip: Option<ClipId>,
+}
+
 fn address(p: &Arc<Project>) -> usize {
     Arc::as_ptr(p) as usize
 }
@@ -114,6 +127,13 @@ impl Collab {
     }
 
     /// A project became the session's (called from `Session::bump`).
+    /// One of this person's changes was not applied: kept for the interface to show, and logged.
+    fn refuse(&mut self, by: Option<(u32, String)>, clip: Option<ClipId>, why: &str) {
+        self.refusals += 1;
+        log::warn!("collaboration: a change was not applied ({why})");
+        self.refused = Some(Refusal { serial: self.refusals, by, clip });
+    }
+
     pub(crate) fn note(&mut self, project: &Arc<Project>) {
         if let State::Live(client) = &self.state {
             self.tags.insert(address(project), client.foreign_len());
@@ -199,7 +219,10 @@ impl Collab {
                 let State::Live(client) = &mut self.state else { return Ok(()) };
                 let r = client.remote(&msg)?;
                 if let Some(why) = r.rejected {
-                    s.events.push(Event::Toast { message: format!("Someone else's change came first: yours was not applied ({why})"), error: true });
+                    let message = format!("Someone else's change came first: yours was not applied ({why})");
+                    s.log.push(crate::panels::Level::Warning, "collab", message.clone());
+                    s.events.push(Event::Toast { message, error: true });
+                    self.refuse(None, None, &why);
                 }
                 if r.changed {
                     self.install(s)?;
@@ -339,8 +362,15 @@ impl Collab {
             // our unconfirmed changes no longer fit what the others did: the room will refuse them too
             None if client.pending() > 0 => {
                 client.abandon_pending();
-                s.events.push(Event::Toast { message: "Someone else's change came first: yours was not applied".into(), error: true });
-                doc::from_doc(client.visible())?
+                let message = "Someone else's change came first: yours was not applied".to_string();
+                s.log.push(crate::panels::Level::Warning, "collab", message.clone());
+                s.events.push(Event::Toast { message, error: true });
+                let project = doc::from_doc(client.visible())?;
+                // (the fields, not `refuse`: the client is borrowed from `self.state`)
+                self.refusals += 1;
+                log::warn!("collaboration: a change was not applied (it no longer fits what the others did)");
+                self.refused = Some(Refusal { serial: self.refusals, by: None, clip: None });
+                project
             }
             None => return Err("the shared document can no longer be read".into()),
         };
@@ -372,6 +402,28 @@ impl Collab {
         s.previews.live.publish_project(s.project.clone());
         Ok(())
     }
+}
+
+/// Somebody else holds a clip: a command has to be checked against what they hold before it stands.
+pub(crate) fn guards(s: &Session) -> bool {
+    s.collab.as_ref().is_some_and(|c| !c.held_by_others().is_empty())
+}
+
+/// Why the change from `before` to the session's project cannot stand: it changes a clip somebody
+/// else holds. The room asks the same question and would refuse the change, a moment later.
+pub(crate) fn held_change(s: &mut Session, before: &Project) -> Option<String> {
+    let collab = s.collab.as_ref()?;
+    let others = collab.held_by_others();
+    let ids: BTreeSet<u64> = others.keys().copied().collect();
+    let (was, is) = (doc::to_doc(before).ok()?, doc::to_doc(&s.project).ok()?);
+    let clip = filmcraft_collab::room::changed(&was, &is, &ids)?;
+    let site = *others.get(&clip)?;
+    let who = collab.peers.get(&site).cloned().unwrap_or_else(|| "Someone else".into());
+    let why = format!("{who} is working on a clip this would change");
+    s.collab.as_mut()?.refuse(Some((site, who)), Some(ClipId(clip)), &why);
+    // told as the room's refusal is, for a caller that drops the command's error
+    s.events.push(Event::Toast { message: why.clone(), error: true });
+    Some(why)
 }
 
 /// `snapshot`, an undo or redo state about to be restored, with every change the other people
@@ -442,6 +494,8 @@ impl Session {
             peers: BTreeMap::new(),
             presence: BTreeMap::new(),
             held: BTreeMap::new(),
+            refused: None,
+            refusals: 0,
             asked: Vec::new(),
             media: BTreeMap::new(),
             media_busy: BTreeSet::new(),
@@ -473,6 +527,11 @@ impl Session {
     pub fn collab_held(&self) -> Vec<(ClipId, u32, String)> {
         let Some(c) = &self.collab else { return Vec::new() };
         c.held_by_others().into_iter().map(|(clip, site)| (ClipId(clip), site, c.peers.get(&site).cloned().unwrap_or_default())).collect()
+    }
+
+    /// The last change of this person's that was not applied, if any since the room was joined.
+    pub fn collab_refusal(&self) -> Option<Refusal> {
+        self.collab.as_ref().and_then(|c| c.refused.clone())
     }
 
     /// In a room or on the way into one.

@@ -3804,3 +3804,5 @@
 	Paste the invitation you were sent. The shared project opens in place of the one open here.	Collez l'invitation que vous avez reçue. Le projet partagé s'ouvre à la place de celui qui est ouvert ici.
 	A shared project is open. Close it before joining another.	Un projet partagé est ouvert. Fermez-le avant d'en rejoindre un autre.
 	Joining the shared project…	Connexion au projet partagé…
+	{name} is working on a clip this would change: your change was not applied	{name} travaille sur un clip que ce changement toucherait : votre changement n'a pas été appliqué
+	Someone else's change came first: yours was not applied	Le changement de quelqu'un d'autre est passé avant : le vôtre n'a pas été appliqué

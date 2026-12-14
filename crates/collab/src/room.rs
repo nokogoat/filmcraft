@@ -88,8 +88,9 @@ fn entities<'a>(doc: &'a Value, ids: &BTreeSet<u64>, out: &mut BTreeMap<u64, &'a
     }
 }
 
-/// The first of `ids` that is not the same in `before` and `after` (changed or gone).
-fn changed(before: &Value, after: &Value, ids: &BTreeSet<u64>) -> Option<u64> {
+/// The first of `ids` that is not the same in `before` and `after` (changed or gone). The room refuses a change
+/// that does this to what somebody else holds; a replica asks the same question before it sends one.
+pub fn changed(before: &Value, after: &Value, ids: &BTreeSet<u64>) -> Option<u64> {
     if ids.is_empty() {
         return None;
     }

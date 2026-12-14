@@ -1003,6 +1003,9 @@ impl Session {
         if outermost {
             self.command_origin = Some(id.to_string());
         }
+        // In a shared project a clip somebody else holds cannot be changed from here. The room would refuse
+        // the change a moment after it showed, and take it back; the command is checked before it stands.
+        let held_guard = (outermost && collab::guards(self)).then(|| (self.project.clone(), self.state.clone(), self.history.clone()));
         self.exec_depth += 1;
         // Last-resort guard: a panic in a command (a bug that escaped the never-crash rules)
         // becomes an error for the caller (UI, CLI, control channel, MCP) instead of taking the
@@ -1013,6 +1016,17 @@ impl Session {
         if outermost {
             self.command_origin = None;
         }
+        let r = match held_guard {
+            Some((project, state, history)) if r.is_ok() && !Arc::ptr_eq(&project, &self.project) => match collab::held_change(self, &project) {
+                Some(why) => {
+                    (self.project, self.state, self.history) = (project, state, history);
+                    self.bump();
+                    Err(EngineError::Other(why))
+                }
+                None => r,
+            },
+            _ => r,
+        };
         if self.exec_depth == 0 {
             source_monitor::track_history(self);
         }

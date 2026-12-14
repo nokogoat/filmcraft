@@ -12,6 +12,9 @@ limits are listed [below](#limits). Do not use it for work you cannot lose.
   and their playhead (hidden while they play).
 - **A clip someone works on is theirs.** Selecting a clip holds it: for the others it is dimmed,
   framed in that person's colour, and cannot be selected or changed until they let go.
+  An edit of yours that would change it (a clip dropped onto it, a ripple that would shift it) is
+  refused at once, before it shows: the Timeline says who is working on the clip, for a few
+  seconds, and frames it. Their clip stays held for as long as they keep it selected.
 - **A drag you can watch.** While someone drags or trims a clip, the others see where it would
   land. The project changes when they drop it.
 - **The same media for everyone.** Whoever adds a file sends it to the room; the others fetch what
@@ -66,6 +69,10 @@ document and sends the difference, addressed by the id of each clip, track or ma
 (`filmcraft-relay`) puts every change in one order, refuses one that would break the project or
 touch a clip someone else holds, and sends it to everyone. Each person sees the confirmed document
 with their own unconfirmed changes on top.
+
+A room opened from Share Project writes what it does (who joins, each change it orders, each one
+it refuses and why) to `collab-room.log` in FilmCraft's `Logs` folder, on the computer that shared
+the project. A change that was not applied is also in FilmCraft's own log there.
 
 | Where | What |
 |---|---|

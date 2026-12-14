@@ -316,6 +316,34 @@ fn a_clip_someone_has_selected_is_theirs_until_they_let_go() {
 }
 
 #[test]
+fn an_edit_that_would_change_a_clip_someone_holds_is_refused_at_once_and_says_who() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    let home = where_is(net.a(), d.v2_clip).unwrap();
+    select(net.a(), &[d.v2_clip]);
+    net.settle();
+    let (before, steps) = (shared(net.b()), net.b().history.undo.len());
+
+    // Dropped onto the clip A holds, B's own clip would cut it. Nothing has travelled yet: B is told now, by name.
+    let refused = place(net.b(), d.v1_clip, home.0, home.1).unwrap_err().to_string();
+    assert!(refused.contains("A is working on"), "{refused}");
+    assert_eq!(shared(net.b()), before, "the project is as it was before the room hears of anything");
+    assert_eq!(net.b().history.undo.len(), steps, "a refused edit is not an undo step");
+    let refusal = net.b().collab_refusal().unwrap();
+    assert_eq!((refusal.clip, refusal.by.map(|(site, _)| site)), (Some(d.v2_clip), Some(net.peers[0].site)));
+    let seq = net.room.seq();
+    net.settle();
+    assert_eq!(net.room.seq(), seq, "and the room was sent no change");
+
+    // an edit that leaves the held clip alone goes through, and a later refusal is a new one
+    place(net.b(), d.v1_clip, d.v3, seconds(20.0)).unwrap();
+    net.settle();
+    net.agree();
+    assert!(place(net.b(), d.v2_clip, d.v3, seconds(5.0)).is_err());
+    assert!(net.b().collab_refusal().unwrap().serial > refusal.serial);
+}
+
+#[test]
 fn two_people_who_select_the_same_clip_at_once_leave_it_to_one() {
     let mut net = Net::pair();
     let d = demo(net.a());

@@ -17,11 +17,15 @@ use crate::panels::labels;
 /// The shortest time between two presence messages, in seconds.
 const EVERY: f64 = 0.04;
 
-/// What was last told to the room, and when.
+/// How long a change that was not applied stays written over the lanes, in seconds.
+const REFUSAL_SHOWN: f64 = 5.0;
+
+/// What was last told to the room, and when; and the last refusal written over the lanes, and since when.
 #[derive(Default)]
 pub struct Sent {
     value: Option<Value>,
     at: f64,
+    refusal: (u64, f64),
 }
 
 /// Tell the room where this person is, when it changed; draw where the others are.
@@ -51,10 +55,24 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
     if app.tl.presence.value.as_ref() != Some(&mine) {
         if now - app.tl.presence.at >= EVERY {
             app.session.collab_presence(mine.clone());
-            app.tl.presence = Sent { value: Some(mine), at: now };
+            (app.tl.presence.value, app.tl.presence.at) = (Some(mine), now);
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(EVERY));
         }
+    }
+
+    // A change of this person's that was just refused. The status line says it once, where few people look while
+    // they drag a clip: it is written over the lanes too, for a few seconds, with the clip that was in the way.
+    let refusal = app.session.collab_refusal();
+    match &refusal {
+        Some(r) if r.serial != app.tl.presence.refusal.0 => app.tl.presence.refusal = (r.serial, now),
+        Some(_) => {}
+        // a new room counts from one again
+        None => app.tl.presence.refusal = (0, now),
+    }
+    let refusal = refusal.filter(|_| now - app.tl.presence.refusal.1 < REFUSAL_SHOWN);
+    if refusal.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
 
     let rows = &app.tl.rows;
@@ -78,6 +96,19 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
         painter.rect_filled(at, 2.0, Color32::from_black_alpha(120));
         painter.rect_stroke(at.shrink(1.0), 2.0, Stroke::new(2.0, color(app, site)), StrokeKind::Inside);
         tag(&name, color(app, site), at.min + egui::vec2(2.0, 2.0));
+    }
+    if let Some(refusal) = &refusal {
+        let (back, text) = match &refusal.by {
+            Some((site, name)) => (color(app, *site), tlf!("{name} is working on a clip this would change: your change was not applied", name = name.as_str())),
+            None => (ui.visuals().warn_fg_color, tl!("Someone else's change came first: yours was not applied").to_string()),
+        };
+        if let Some(at) = refusal.clip.and_then(|clip| seq.find_item(clip)).and_then(|(track, item)| span(track.0, item.start, item.end())) {
+            painter.rect_stroke(at, 2.0, Stroke::new(4.0, back), StrokeKind::Inside);
+        }
+        let text = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::BLACK);
+        let notice = Align2::CENTER_TOP.anchor_size(Pos2::new(lanes.center().x, lanes.top() + 6.0), text.size() + egui::vec2(16.0, 8.0));
+        painter.rect_filled(notice, 4.0, back);
+        painter.galley(notice.min + egui::vec2(8.0, 4.0), text, Color32::BLACK);
     }
     for (site, name, there) in &peers {
         let Some(there) = there.as_ref().filter(|p| p["seq"].as_u64() == Some(seq_id.0)) else { continue };
