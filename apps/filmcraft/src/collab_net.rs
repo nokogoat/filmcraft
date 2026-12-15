@@ -219,7 +219,7 @@ fn keep_connected(
             }
             // the room this program opened is gone: open it again
             if let Some(own) = own
-                && let Ok(mut room) = open_room(&own.relay, own.key.as_deref(), &own.cache)
+                && let Ok(mut room) = open_room(&own.relay, own.key.as_deref(), &own.cache, true)
             {
                 log::info!("collaboration: the room at {} was gone and is opened again", own.relay);
                 let _ = std::thread::Builder::new().name("collab-room".into()).spawn(move || drop(room.wait()));
@@ -254,7 +254,7 @@ pub fn host(cache: PathBuf) -> filmcraft_ui_egui::CollabHost {
 fn connect(session: &mut Session, ctx: &egui::Context, request: &filmcraft_ui_egui::CollabRequest, cache: PathBuf) -> Result<(), String> {
     let name = Some(request.name.trim().to_string()).filter(|name| !name.is_empty());
     // Sharing at an address where no room answers yet opens the room, when the address is this computer's.
-    let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref(), &cache)?) } else { None };
+    let opened = if request.host && !answers(&request.relay) { Some(open_room(&request.relay, request.key.as_deref(), &cache, false)?) } else { None };
     // A room opened here is talked to here: whatever becomes of the network the others come by, this
     // program keeps its room. The others are still given the address that was typed.
     let (relay, own) = match (&opened, request.relay.rsplit_once(':')) {
@@ -301,7 +301,8 @@ fn is_this_computer(host: &str) -> bool {
 }
 
 /// Start `filmcraft-relay` (the program beside this one) for the room at `relay`, and wait until it listens.
-fn open_room(relay: &str, key: Option<&str>, cache: &std::path::Path) -> Result<std::process::Child, String> {
+/// `again`: it is the room that was there, which goes on from what it wrote down, not a new one.
+fn open_room(relay: &str, key: Option<&str>, cache: &std::path::Path, again: bool) -> Result<std::process::Child, String> {
     let (host, port) = relay.rsplit_once(':').ok_or("a room's address ends with a port, like :9900")?;
     if !is_this_computer(host) {
         return Err(format!(
@@ -320,6 +321,13 @@ fn open_room(relay: &str, key: Option<&str>, cache: &std::path::Path) -> Result<
     let mut command = std::process::Command::new(program);
     // every address of this computer: the one typed is the one the others are given
     command.args(["--port", port, "--bind", if loopback { "127.0.0.1" } else { "0.0.0.0" }, "--once"]);
+    if let Some(data) = cache.parent() {
+        let journal = data.join(format!("collab-room-{port}.journal"));
+        if !again {
+            let _ = std::fs::remove_file(&journal);
+        }
+        command.arg("--journal").arg(journal);
+    }
     // What the room says (who joins, each change it orders, each one it refuses and why) is kept beside this
     // program's own log, for when two people did not see the same thing. A room opened again writes after the one
     // before it, whose last lines say how it ended. A room that cannot write there says nothing.
@@ -540,11 +548,11 @@ mod tests {
         assert!(!is_this_computer("192.0.2.1") && !is_this_computer("example.org"));
         // both are refused before a room starts: nothing is written
         let nowhere = std::env::temp_dir().join("collab-media");
-        let refused = open_room("192.0.2.1:9900", Some("k"), &nowhere).map(|_| ()).unwrap_err();
+        let refused = open_room("192.0.2.1:9900", Some("k"), &nowhere, false).map(|_| ()).unwrap_err();
         assert!(refused.contains("192.0.2.1:9900"), "{refused}");
         let local = local_address();
         assert!(is_this_computer(&local), "{local} is where the others reach this computer");
-        assert!(open_room(&format!("{local}:9900"), None, &nowhere).is_err() || local == "127.0.0.1", "a room others can reach needs a key");
+        assert!(open_room(&format!("{local}:9900"), None, &nowhere, false).is_err() || local == "127.0.0.1", "a room others can reach needs a key");
     }
 
     #[test]

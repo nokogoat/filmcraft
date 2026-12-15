@@ -9,18 +9,27 @@
 //! It is also the room's media store: a connection whose first line is a `put` or a `get` carries
 //! one media file, so people who lack a file of the project fetch it from here.
 //!
-//! Usage: `filmcraft-relay [--port 9900] [--bind 127.0.0.1]`. `FILMCRAFT_COLLAB_KEY`, when set,
+//! The room writes every change to a journal before it confirms it ([`journal`]): a relay that is killed and
+//! started again is the same room. The journal goes when the room does.
+//!
+//! Usage: `filmcraft-relay [--port 9900] [--bind 127.0.0.1] [--journal FILE]`. `FILMCRAFT_COLLAB_KEY`, when set,
 //! is the key every person must present. The relay listens on this machine only unless `--bind`
 //! says otherwise: the connection is not encrypted.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod journal;
+
+use filmcraft_collab::room::Kept;
 use filmcraft_collab::{ClientMsg, Room, ServerMsg, To};
+use journal::Journal;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 
 /// A line longer than this is not a message of ours (the largest is a whole project).
@@ -66,6 +75,7 @@ fn main() -> ExitCode {
     let (mut port, mut bind) = (9900u16, "127.0.0.1".to_string());
     // `--once`: a room an editor opened for one session; it ends when the last person has left
     let mut once = false;
+    let mut journal = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--once" {
@@ -78,10 +88,14 @@ fn main() -> ExitCode {
                 bind = v;
                 true
             }
+            ("--journal", Some(v)) => {
+                journal = Some(PathBuf::from(v));
+                true
+            }
             _ => false,
         };
         if !parsed {
-            eprintln!("usage: filmcraft-relay [--port 9900] [--bind 127.0.0.1] [--once]   (key: FILMCRAFT_COLLAB_KEY)");
+            eprintln!("usage: filmcraft-relay [--port 9900] [--bind 127.0.0.1] [--once] [--journal FILE]   (key: FILMCRAFT_COLLAB_KEY)");
             return ExitCode::from(2);
         }
     }
@@ -115,10 +129,19 @@ fn main() -> ExitCode {
     std::thread::spawn(move || accept(&listener, &tx, &accepting));
 
     let linger = std::env::var("FILMCRAFT_RELAY_LINGER").ok().and_then(|v| v.parse().ok()).map_or(LINGER, std::time::Duration::from_secs);
-    let mut room = Room::new(key.clone());
+    // the port is this relay's, so the journal named after it is too
+    let journal = journal.or_else(|| Journal::usual_place(port)).map(|path| {
+        note!("the room is written down in {}", path.display());
+        Rc::new(RefCell::new(Journal::new(path)))
+    });
+    if journal.is_none() {
+        note!("no place to write the room down (see --journal): it is lost if this program ends without warning");
+    }
+    let mut room = taken_up(journal.as_ref(), key.as_deref()).unwrap_or_else(|| Room::new(key.clone()));
+    write_down(&mut room, journal.as_ref());
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     // since when everyone has been gone from a room that had a document
-    let mut left: Option<std::time::Instant> = None;
+    let mut left = room.doc().is_some().then(std::time::Instant::now);
     loop {
         if room.peers() > 0 {
             left = None;
@@ -129,7 +152,11 @@ fn main() -> ExitCode {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     note!("nobody came back: the room's document and media files are dropped");
                     store.empty();
+                    if let Some(journal) = &journal {
+                        journal.borrow_mut().remove();
+                    }
                     room = Room::new(key.clone());
+                    write_down(&mut room, journal.as_ref());
                     left = None;
                     if once {
                         break;
@@ -163,6 +190,9 @@ fn main() -> ExitCode {
                     note!("the room starts again from a new document: the media files of the one before are dropped");
                     store.empty();
                 }
+                if let Some(journal) = journal.as_ref().filter(|journal| journal.borrow().is_long()) {
+                    shorten(&room, &mut journal.borrow_mut());
+                }
             }
             Event::Closed(id) => {
                 if let Some(site) = conns.remove(&id).and_then(|c| c.site) {
@@ -179,6 +209,43 @@ fn main() -> ExitCode {
     }
     let _ = std::fs::remove_dir_all(&store.dir);
     ExitCode::SUCCESS
+}
+
+/// The room a relay at this port was when it ended without warning, if its journal says.
+fn taken_up(journal: Option<&Rc<RefCell<Journal>>>, key: Option<&str>) -> Option<Room> {
+    let mut journal = journal?.borrow_mut();
+    let found = journal.read().and_then(|found| found.map(|(room, since)| Room::restore(key.map(str::to_string), room, since)).transpose());
+    match found {
+        Ok(room) => {
+            let room = room?;
+            note!("the room is taken up again where it was, at change #{}", room.seq());
+            // a fresh file: the old one may end with half a line
+            shorten(&room, &mut journal);
+            Some(room)
+        }
+        Err(why) => {
+            let aside = journal.set_aside().map_or_else(String::new, |path| format!("; it is kept as {}", path.display()));
+            note!("the journal of the room before cannot be read ({why}){aside}");
+            None
+        }
+    }
+}
+
+/// Have `room` write what it must remember to `journal` before it tells anyone.
+fn write_down(room: &mut Room, journal: Option<&Rc<RefCell<Journal>>>) {
+    if let Some(journal) = journal.cloned() {
+        room.keep_with(Box::new(move |kept| journal.borrow_mut().keep(kept)));
+    }
+}
+
+/// Start the journal over from the room as it is.
+fn shorten(room: &Room, journal: &mut Journal) {
+    if let Some(snapshot) = room.snapshot()
+        && let Err(why) = journal.keep(&Kept::Room(snapshot))
+    {
+        note!("the journal could not start over: {why}");
+        journal.put_off();
+    }
 }
 
 fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {

@@ -82,6 +82,14 @@ The room lets go of a connection that is silent for twenty. On a new connection 
 which room it was in and the last change it applied; the room it was in sends what it missed, and
 the program then sends again the changes the room never ordered.
 
+The room writes each change to a journal on its disk before it tells anyone the change is in; a
+change it cannot write is refused. A relay that ends without warning and is started again reads the
+journal and is the same room: nobody loses a change that was confirmed, whoever comes back first.
+For a room opened from Share Project the journal is `collab-room-<port>.journal` in FilmCraft's data
+folder, and for `filmcraft-relay` started by hand `filmcraft-relay/room-<port>.journal` in the
+account's state folder (`--journal FILE` says otherwise). It holds the project, readable by that
+account only, and is removed when the room closes.
+
 A room opened from Share Project writes what it does and when (who joins, each change it orders,
 each one it refuses and why) to `collab-room.log` in FilmCraft's `Logs` folder, on the computer that shared
 the project. A change that was not applied is also in FilmCraft's own log there.
@@ -114,8 +122,11 @@ Use it with people you trust, on a network you trust.
   port before giving the key, can slow it down or fill its disk. `filmcraft-relay` refuses to
   listen beyond this machine without a room key (`FILMCRAFT_COLLAB_KEY`).
 - A change that arrives from the room is checked less than a project file opened from disk.
-- The room keeps the project in memory only: a minute and a half after the last person leaves, the
-  shared document is gone unless someone saved it.
+- A minute and a half after the last person leaves, the shared document and its journal are gone
+  unless someone saved the project. Sharing a project at the same address starts a new room: a
+  journal left there is not read.
+- Nothing says who saves the project: people who save to the same file replace each other's, and
+  an older copy can replace a newer one.
 - Whether someone still works on what they have selected is seen from the Timeline panel: while
   that panel is not shown at theirs, their clips stay held or free as they were when it was last
   shown.
@@ -123,10 +134,10 @@ Use it with people you trust, on a network you trust.
   leave and join, and what they held was free meanwhile. A change made without a connection is
   sent later, so it can find the clip changed by someone else: the room refuses it then, as it
   refuses any change, and the Timeline says so.
-- The room remembers the latest 4096 changes. Someone who missed more, or who comes back to a room
-  that had to be opened again, is sent the whole project: their unsent changes go on top of it and
-  their undo history is emptied. A room that is gone is opened again only by the program that
-  opened it, and starts from the project that program has.
+- The room remembers the latest 4096 changes. Someone who missed more is sent the whole project:
+  their unsent changes go on top of it and their undo history is emptied. A room that is gone is
+  opened again only by the program that opened it. If its journal is gone too, it starts from the
+  project of whoever comes back first, and a change only the others had is lost.
 - After two minutes without a connection, collaboration stops for that person; the project stays
   open as it is there.
 - A list of effects, of keyframes or of a bin's children is sent whole: when two people change the

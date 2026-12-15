@@ -13,3 +13,10 @@ chrono = { workspace = true, features = ["clock"] }
 filmcraft-collab = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+filmcraft-project = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

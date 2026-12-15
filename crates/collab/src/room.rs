@@ -3,6 +3,7 @@
 use crate::doc::check_doc;
 use crate::patch::apply;
 use crate::wire::{ClientMsg, MediaInfo, Ordered, PeerInfo, ServerMsg};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -15,6 +16,34 @@ pub enum To {
 }
 
 pub type Out = Vec<(To, ServerMsg)>;
+
+/// A room with a document, as it can be written down and taken up again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    id: u64,
+    version: Option<String>,
+    doc: Value,
+    sound: bool,
+    seq: u64,
+    last_site: u32,
+    /// The latest changes, which `doc` has already.
+    log: Vec<Ordered>,
+}
+
+/// What a room has to remember to be the same room after it ends without warning.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kept {
+    /// It started, or starts over, from here: nothing before this matters.
+    Room(Snapshot),
+    /// It ordered a change.
+    Op(Ordered),
+    /// It gave someone this site, which nobody is given again.
+    Site(u32),
+}
+
+/// Writes down what a room has to remember. The room tells nobody of what could not be written.
+pub type Keep = Box<dyn FnMut(&Kept) -> Result<(), String>>;
 
 pub struct Room {
     /// What a `Hello` must carry, when the relay was started with one.
@@ -39,6 +68,7 @@ pub struct Room {
     log: VecDeque<(Ordered, usize)>,
     log_bytes: usize,
     remembers: usize,
+    keep: Option<Keep>,
 }
 
 /// The most changes a room keeps for whoever comes back, and the most text they take together. A replica that
@@ -157,7 +187,61 @@ impl Room {
             log: VecDeque::new(),
             log_bytes: 0,
             remembers: MAX_LOG,
+            keep: None,
         }
+    }
+
+    /// The room `snapshot` is of, with what happened in it `since`. The people who were in it come back to it as
+    /// after any lost connection.
+    pub fn restore(key: Option<String>, snapshot: Snapshot, since: Vec<Kept>) -> Result<Self, String> {
+        let Snapshot { id, version, doc, sound, seq, last_site, log } = snapshot;
+        let mut room = Self { id, version, sound, seq, last_site, ..Self::new(key) };
+        log.into_iter().for_each(|op| room.log(op));
+        let mut doc = doc;
+        for kept in since {
+            match kept {
+                Kept::Op(op) if op.seq == room.seq + 1 => {
+                    apply(&mut doc, &op.patch);
+                    room.seq = op.seq;
+                    room.log(op);
+                }
+                Kept::Op(op) => return Err(format!("change #{} does not follow #{}", op.seq, room.seq)),
+                Kept::Site(site) => room.last_site = room.last_site.max(site),
+                Kept::Room(_) => return Err("a room starts in the middle of another one".into()),
+            }
+        }
+        crate::doc::from_doc(&doc)?;
+        room.doc = Some(doc);
+        Ok(room)
+    }
+
+    /// The room as it is, when it has a document.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        Some(Snapshot {
+            id: self.id,
+            version: self.version.clone(),
+            doc: self.doc.clone()?,
+            sound: self.sound,
+            seq: self.seq,
+            last_site: self.last_site,
+            log: self.log.iter().map(|(op, _)| op.clone()).collect(),
+        })
+    }
+
+    /// From now on, what the room has to remember is written down by `keep` before anyone is told of it.
+    pub fn keep_with(&mut self, keep: Keep) {
+        self.keep = Some(keep);
+    }
+
+    fn keep(&mut self, kept: &Kept) -> Result<(), String> {
+        self.keep.as_mut().map_or(Ok(()), |keep| keep(kept)).map_err(|why| format!("the room could not write it down: {why}"))
+    }
+
+    fn log(&mut self, op: Ordered) {
+        let bytes = serde_json::to_string(&op.patch).map_or(0, |text| text.len());
+        self.log.push_back((op, bytes));
+        self.log_bytes += bytes;
+        self.trim_log();
     }
 
     /// What tells this room from another one (see [`ServerMsg::Welcome`]).
@@ -207,7 +291,7 @@ impl Room {
         // Whoever opens a room that everyone has left starts it again from their document: what was left
         // in it has nobody to speak for it.
         if doc.is_some() && resume.is_none() && self.doc.is_some() && self.peers.is_empty() {
-            *self = Self { remembers: self.remembers, ..Self::new(self.key.take()) };
+            *self = Self { remembers: self.remembers, keep: self.keep.take(), ..Self::new(self.key.take()) };
         }
         // A replica that comes back offers its document for a room that has none left; a room that has one keeps it.
         let hosting = doc.is_some() && (resume.is_none() || self.doc.is_none());
@@ -245,6 +329,16 @@ impl Room {
         }
         self.last_site += 1;
         let site = self.last_site;
+        let kept = match self.snapshot().filter(|_| hosting) {
+            Some(snapshot) => Kept::Room(snapshot),
+            None => Kept::Site(site),
+        };
+        if let Err(why) = self.keep(&kept) {
+            if hosting {
+                (self.doc, self.version) = (None, None);
+            }
+            return Err(why);
+        }
         let peers = self.peers.iter().map(|(site, name)| PeerInfo { site: *site, name: name.clone() }).collect();
         self.peers.insert(site, name.clone());
         // who comes back to the room they were in is sent what they missed, when the room still has all of it
@@ -271,12 +365,15 @@ impl Room {
                 match check_doc(&next) {
                     Err(why) if self.sound || crate::doc::from_doc(&next).is_err() => vec![(To::One(site), ServerMsg::Reject { id, why })],
                     _ => {
+                        let op = Ordered { seq: self.seq + 1, site, id, patch: patch.clone() };
+                        let kept = Kept::Op(op.clone());
+                        // once it is told it was ordered, a replica counts on the change being there
+                        if let Err(why) = self.keep(&kept) {
+                            return vec![(To::One(site), ServerMsg::Reject { id, why })];
+                        }
                         self.doc = Some(next);
-                        self.seq += 1;
-                        let bytes = serde_json::to_string(&patch).map_or(0, |text| text.len());
-                        self.log.push_back((Ordered { seq: self.seq, site, id, patch: patch.clone() }, bytes));
-                        self.log_bytes += bytes;
-                        self.trim_log();
+                        self.seq = op.seq;
+                        self.log(op);
                         vec![(To::All, ServerMsg::Op { seq: self.seq, site, id, patch })]
                     }
                 }

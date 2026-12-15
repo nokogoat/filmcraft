@@ -1,5 +1,6 @@
 //! Live collaboration between sessions: a room in memory, real projects, real commands.
 
+use filmcraft_collab::room::Kept;
 use filmcraft_collab::{ClientMsg, Room, To, doc};
 use filmcraft_engine::collab::{Link, LinkEvent, MediaDone, MediaJob, MediaLink};
 use filmcraft_engine::{Event, Session};
@@ -7,6 +8,7 @@ use filmcraft_project::{ClipId, TrackId};
 use filmcraft_time::Tick;
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 struct Peer {
     s: Session,
@@ -539,6 +541,71 @@ fn a_room_everyone_lost_starts_again_from_whoever_comes_back_first() {
     now.dedup();
     assert_eq!(now.len(), 3);
     net.agree();
+}
+
+/// What the room writes down from now on, one line each.
+fn written_down(net: &mut Net) -> Arc<Mutex<Vec<String>>> {
+    let line = |kept: &Kept| serde_json::to_string(kept).unwrap();
+    let lines = Arc::new(Mutex::new(vec![line(&Kept::Room(net.room.snapshot().unwrap()))]));
+    let into = lines.clone();
+    net.room.keep_with(Box::new(move |kept| {
+        into.lock().unwrap().push(line(kept));
+        Ok(())
+    }));
+    lines
+}
+
+/// The room started again from what it wrote down, as a relay that was killed does.
+fn taken_up(lines: &Mutex<Vec<String>>) -> Room {
+    let mut kept: Vec<Kept> = lines.lock().unwrap().iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let Kept::Room(room) = kept.remove(0) else { panic!("a room comes first") };
+    Room::restore(None, room, kept).unwrap()
+}
+
+#[test]
+fn a_confirmed_change_survives_the_room_whoever_comes_back_first() {
+    for first in [0, 1] {
+        let mut net = Net::pair();
+        let d = demo(net.a());
+        let home = where_is(net.a(), d.a2_clip);
+        let lines = written_down(&mut net);
+        // A's connection goes; B's change is confirmed after that; then the room ends
+        net.cut(0, false);
+        place(net.b(), d.a2_clip, d.a3, seconds(12.0)).unwrap();
+        net.settle();
+        assert_eq!(pending(net.b()), 0, "B was told its change is in");
+        net.cut(1, false);
+        place(net.a(), d.v1_clip, d.v3, seconds(20.0)).unwrap();
+        net.room = taken_up(&lines);
+
+        net.back(first);
+        net.back(1 - first);
+        net.agree();
+        assert_eq!(where_is(net.a(), d.a2_clip), Some((d.a3, seconds(12.0))), "peer {first} came back first");
+        assert_eq!(where_is(net.b(), d.v1_clip), Some((d.v3, seconds(20.0))), "what A did meanwhile is sent");
+        assert_eq!(net.room.seq(), 2, "each change was made once");
+        // and it is still B's own change to take back
+        net.b().execute("edit.undo", json!({})).unwrap();
+        net.settle();
+        net.agree();
+        assert_eq!(where_is(net.a(), d.a2_clip), home);
+        assert_eq!(where_is(net.a(), d.v1_clip), Some((d.v3, seconds(20.0))));
+    }
+}
+
+#[test]
+fn a_change_the_room_cannot_write_down_is_not_confirmed() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    let home = where_is(net.a(), d.a2_clip);
+    net.room.keep_with(Box::new(|_| Err("the disk is full".into())));
+    errors(net.b());
+    place(net.b(), d.a2_clip, d.a3, seconds(12.0)).unwrap();
+    net.settle();
+    net.agree();
+    assert_eq!(where_is(net.b(), d.a2_clip), home, "B has the project everyone has");
+    assert!(errors(net.b()) > 0, "and is told");
+    assert_eq!(net.room.seq(), 0);
 }
 
 #[test]
