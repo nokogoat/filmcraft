@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true, features = ["clock"] }
 filmcraft-collab = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

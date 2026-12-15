@@ -20,12 +20,19 @@ const EVERY: f64 = 0.04;
 /// How long a change that was not applied stays written over the lanes, in seconds.
 const REFUSAL_SHOWN: f64 = 5.0;
 
-/// What was last told to the room, and when; and the last refusal written over the lanes, and since when.
+/// How long after their last click, key or change of selection a person still holds what they have selected, in
+/// seconds. Long enough to select a clip and then act on it; short enough that a clip left selected is not in the
+/// others' way.
+const HOLDS_FOR: f64 = 3.0;
+
+/// What was last told to the room, and when; the last refusal written over the lanes, and since when; and what
+/// this person had selected when they last did something, and when that was.
 #[derive(Default)]
 pub struct Sent {
     value: Option<Value>,
     at: f64,
     refusal: (u64, f64),
+    acted: (Vec<u64>, f64),
 }
 
 /// Tell the room where this person is, when it changed; draw where the others are.
@@ -41,6 +48,23 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
         Some(json!({"track": row.track.0, "time": axis.tick_at(p.x, row.lane_left).0}))
     });
     let selection: Vec<u64> = app.session.state.selection.iter().map(|c| c.0).collect();
+    // Whoever stops working lets go of what they have selected: the room is told they rest.
+    let now = ui.input(|i| i.time);
+    let acts = app.tl.preview.is_running()
+        || ui.input(|i| {
+            let typed =
+                |e: &egui::Event| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Copy);
+            i.pointer.any_down() || i.pointer.any_released() || i.events.iter().any(typed)
+        });
+    if acts || app.tl.presence.acted.0 != selection {
+        app.tl.presence.acted = (selection.clone(), now);
+    }
+    let rests_in = HOLDS_FOR - (now - app.tl.presence.acted.1);
+    app.session.collab_rest(rests_in <= 0.0);
+    if rests_in > 0.0 {
+        // nothing else draws a frame for someone who does nothing
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(rests_in));
+    }
     let drag: Vec<Value> = if app.tl.preview.is_running() && app.tl.preview.is_of(Some(seq_id)) {
         let spans = app.tl.preview.spans().into_iter();
         spans.map(|(clip, start, duration, track)| json!({"clip": clip.0, "start": start.0, "duration": duration.0, "track": track.map(|t| t.0)})).collect()
@@ -51,7 +75,6 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &egui::Ui, rect: Rect, seq_id: It
     // timelines reads as their own playback. It is shown again where playback stops.
     let playhead = (!app.playback.playing).then(|| app.session.playhead().0);
     let mine = json!({"seq": seq_id.0, "playhead": playhead, "selection": selection, "pointer": pointer, "drag": drag});
-    let now = ui.input(|i| i.time);
     if app.tl.presence.value.as_ref() != Some(&mine) {
         if now - app.tl.presence.at >= EVERY {
             app.session.collab_presence(mine.clone());

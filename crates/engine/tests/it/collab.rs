@@ -320,6 +320,57 @@ fn select(s: &mut Session, clips: &[ClipId]) {
 }
 
 #[test]
+fn what_someone_has_selected_is_free_while_they_rest_and_theirs_when_they_go_on() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    let home = where_is(net.a(), d.v2_clip);
+    // A moves a clip: it stays selected, as a clip does after a drag
+    select(net.a(), &[d.v2_clip]);
+    net.settle();
+    assert!(place(net.b(), d.v2_clip, d.v3, seconds(5.0)).is_err(), "A is working on it");
+
+    // A looks elsewhere, the clip still selected
+    net.a().collab_rest(true);
+    net.settle();
+    assert_eq!(net.b().collab_holder(d.v2_clip), None);
+    place(net.b(), d.v2_clip, d.v3, seconds(5.0)).unwrap();
+    net.settle();
+    net.agree();
+    assert_ne!(where_is(net.a(), d.v2_clip), home, "B's change stands at A's");
+
+    // A goes on with what is still selected there: it is A's again
+    assert!(net.a().state.selection.contains(&d.v2_clip));
+    net.a().collab_rest(false);
+    net.settle();
+    assert_eq!(net.b().collab_holder(d.v2_clip), Some(net.peers[0].site));
+    assert!(place(net.b(), d.v2_clip, d.v3, seconds(9.0)).is_err());
+}
+
+#[test]
+fn a_clip_left_selected_goes_to_whoever_takes_it_up() {
+    let mut net = Net::pair();
+    let d = demo(net.a());
+    select(net.a(), &[d.v1_clip, d.v2_clip]);
+    net.settle();
+    net.a().collab_rest(true);
+    net.settle();
+    net.a().events.clear();
+
+    select(net.b(), &[d.v2_clip]);
+    net.settle();
+    assert_eq!(net.a().collab_holder(d.v2_clip), Some(net.peers[1].site), "B has it now");
+    // at A's it is no longer selected, and A, who was not reaching for it, is told nothing
+    assert!(!net.a().state.selection.contains(&d.v2_clip) && net.a().state.selection.contains(&d.v1_clip));
+    assert!(!net.a().events.iter().any(|e| matches!(e, Event::Toast { .. })));
+
+    // A goes on: what is left of the selection is A's, B's clip stays B's
+    net.a().collab_rest(false);
+    net.settle();
+    assert_eq!(net.b().collab_holder(d.v1_clip), Some(net.peers[0].site));
+    assert_eq!(net.a().collab_holder(d.v2_clip), Some(net.peers[1].site));
+}
+
+#[test]
 fn a_clip_someone_has_selected_is_theirs_until_they_let_go() {
     let mut net = Net::pair();
     let d = demo(net.a());

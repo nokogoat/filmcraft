@@ -4131,6 +4131,7 @@ dependencies = [
 name = "filmcraft-relay"
 version = "0.21.1"
 dependencies = [
+ "chrono",
  "filmcraft-collab",
  "serde",
  "serde_json",

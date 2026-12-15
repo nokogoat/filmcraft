@@ -55,6 +55,13 @@ struct Conn {
     site: Option<u32>,
 }
 
+/// A line of the room's log, with when: the log is read beside the programs' own, to see what happened in which order.
+macro_rules! note {
+    ($($said:tt)*) => {
+        eprintln!("{} {}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"), format_args!($($said)*))
+    };
+}
+
 fn main() -> ExitCode {
     let (mut port, mut bind) = (9900u16, "127.0.0.1".to_string());
     // `--once`: a room an editor opened for one session; it ends when the last person has left
@@ -91,7 +98,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("filmcraft-relay: room open on {bind}:{port}{}", if key.is_some() { " (key required)" } else { " (no key)" });
+    note!("filmcraft-relay: room open on {bind}:{port}{}", if key.is_some() { " (key required)" } else { " (no key)" });
     let (tx, rx) = channel();
     let store = Store { dir: std::env::temp_dir().join(format!("filmcraft-relay-{}", std::process::id())), key: key.clone() };
     // the project's media, for the people in the room only: not for the machine's other accounts
@@ -103,7 +110,7 @@ fn main() -> ExitCode {
         eprintln!("filmcraft-relay: {}: {e}", store.dir.display());
         return ExitCode::FAILURE;
     }
-    eprintln!("media files are kept in {} while the room is in use", store.dir.display());
+    note!("media files are kept in {} while the room is in use", store.dir.display());
     let accepting = store.clone();
     std::thread::spawn(move || accept(&listener, &tx, &accepting));
 
@@ -120,7 +127,7 @@ fn main() -> ExitCode {
             (Some(since), _) => match rx.recv_timeout(linger.saturating_sub(since.elapsed())) {
                 Ok(event) => event,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    eprintln!("nobody came back: the room's document and media files are dropped");
+                    note!("nobody came back: the room's document and media files are dropped");
                     store.empty();
                     room = Room::new(key.clone());
                     left = None;
@@ -135,7 +142,7 @@ fn main() -> ExitCode {
             (None, true) => match rx.recv_timeout(NOBODY_CAME) {
                 Ok(event) => event,
                 Err(_) => {
-                    eprintln!("nobody is in the room: it closes");
+                    note!("nobody is in the room: it closes");
                     break;
                 }
             },
@@ -153,7 +160,7 @@ fn main() -> ExitCode {
                 on_line(&mut room, &mut conns, id, &line);
                 // someone opened the room anew with a document of theirs: the files of the one before are not its files
                 if room.id() != was {
-                    eprintln!("the room starts again from a new document: the media files of the one before are dropped");
+                    note!("the room starts again from a new document: the media files of the one before are dropped");
                     store.empty();
                 }
             }
@@ -161,9 +168,9 @@ fn main() -> ExitCode {
                 if let Some(site) = conns.remove(&id).and_then(|c| c.site) {
                     let out = room.leave(site);
                     route(&mut conns, out);
-                    eprintln!("site {site} left ({} here)", room.peers());
+                    note!("site {site} left ({} here)", room.peers());
                     if room.peers() == 0 {
-                        eprintln!("the room is empty: it keeps its document for {} s, for whoever comes back", linger.as_secs());
+                        note!("the room is empty: it keeps its document for {} s, for whoever comes back", linger.as_secs());
                         left = Some(std::time::Instant::now());
                     }
                 }
@@ -197,7 +204,7 @@ fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
                             if let Ok(Transfer::Put { .. } | Transfer::Get { .. }) = serde_json::from_str(&line) {
                                 let answer = store.transfer(&line, &mut reader, &mut out);
                                 if let Err(why) = &answer {
-                                    eprintln!("media transfer refused: {why}");
+                                    note!("media transfer refused: {why}");
                                     let _ = writeln!(out, "{}", serde_json::json!({"ok": false, "why": why}));
                                 }
                                 return;
@@ -220,7 +227,7 @@ fn accept(listener: &TcpListener, tx: &Sender<Event>, store: &Store) {
         });
         if let Err(e) = serving {
             // too many connections for this machine: this one is dropped, the room goes on
-            eprintln!("connection {id} not served: {e}");
+            note!("connection {id} not served: {e}");
         }
     }
 }
@@ -263,7 +270,7 @@ impl Store {
                     return Err(format!("the file stopped at {got} of {size} bytes"));
                 }
                 std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
-                eprintln!("media {key}: {size} bytes kept");
+                note!("media {key}: {size} bytes kept");
                 return writeln!(out, "{}", serde_json::json!({"ok": true})).map_err(|e| e.to_string());
             }
             Transfer::Get { key, .. } => key,
@@ -272,7 +279,7 @@ impl Store {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         writeln!(out, "{}", serde_json::json!({"ok": true, "size": size})).map_err(|e| e.to_string())?;
         std::io::copy(&mut file, out).map_err(|e| e.to_string())?;
-        eprintln!("media {key}: {size} bytes sent");
+        note!("media {key}: {size} bytes sent");
         Ok(())
     }
 
@@ -286,7 +293,7 @@ impl Store {
 fn on_line(room: &mut Room, conns: &mut HashMap<u64, Conn>, id: u64, line: &str) {
     let Some(conn) = conns.get_mut(&id) else { return };
     let refuse = |conn: &mut Conn, why: String| {
-        eprintln!("connection {id} refused: {why}");
+        note!("connection {id} refused: {why}");
         send(&mut conn.out, &ServerMsg::Error { why });
         let _ = conn.out.shutdown(Shutdown::Both);
     };
@@ -300,13 +307,13 @@ fn on_line(room: &mut Room, conns: &mut HashMap<u64, Conn>, id: u64, line: &str)
             for (_, m) in &out {
                 match m {
                     ServerMsg::Op { seq, site, patch, .. } => {
-                        eprintln!("#{seq} site {site}: {} operation(s), {} bytes", patch.len(), line.len());
+                        note!("#{seq} site {site}: {} operation(s), {} bytes", patch.len(), line.len());
                         // FILMCRAFT_RELAY_LOG=ops: the start of each change too, to see what an edit sends
                         if std::env::var("FILMCRAFT_RELAY_LOG").is_ok_and(|v| v == "ops") {
                             eprintln!("    {}", line.trim_end().chars().take(700).collect::<String>());
                         }
                     }
-                    ServerMsg::Reject { why, .. } => eprintln!("site {site}: change refused ({why})"),
+                    ServerMsg::Reject { why, .. } => note!("site {site}: change refused ({why})"),
                     _ => {}
                 }
             }
@@ -315,7 +322,7 @@ fn on_line(room: &mut Room, conns: &mut HashMap<u64, Conn>, id: u64, line: &str)
         None => match room.join(msg) {
             Ok((site, out)) => {
                 conn.site = Some(site);
-                eprintln!("site {site} joined ({} here, change #{})", room.peers(), room.seq());
+                note!("site {site} joined ({} here, change #{})", room.peers(), room.seq());
                 out
             }
             Err(why) => return refuse(conn, why),

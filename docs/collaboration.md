@@ -14,7 +14,9 @@ limits are listed [below](#limits). Do not use it for work you cannot lose.
   framed in that person's colour, and cannot be selected or changed until they let go.
   An edit of yours that would change it (a clip dropped onto it, a ripple that would shift it) is
   refused at once, before it shows: the Timeline says who is working on the clip, for a few
-  seconds, and frames it. Their clip stays held for as long as they keep it selected.
+  seconds, and frames it. Their clip stays held while they work: three seconds after their last
+  click or key press it is free again, still selected at theirs, and theirs once more when they go
+  on, unless someone took it up meanwhile.
 - **A drag you can watch.** While someone drags or trims a clip, the others see where it would
   land. The project changes when they drop it.
 - **The same media for everyone.** Whoever adds a file sends it to the room; the others fetch what
@@ -74,14 +76,14 @@ document and sends the difference, addressed by the id of each clip, track or ma
 touch a clip someone else holds, and sends it to everyone. Each person sees the confirmed document
 with their own unconfirmed changes on top.
 
-Each program sends the room a line every two seconds when it has nothing else to send, and the
-room answers: a connection that says nothing for eight seconds is lost, whether or not it closed.
+Each program sends the room a line every two seconds, whatever else it sends, and the room
+answers: a connection that says nothing for eight seconds is lost, whether or not it closed.
 The room lets go of a connection that is silent for twenty. On a new connection the program says
 which room it was in and the last change it applied; the room it was in sends what it missed, and
 the program then sends again the changes the room never ordered.
 
-A room opened from Share Project writes what it does (who joins, each change it orders, each one
-it refuses and why) to `collab-room.log` in FilmCraft's `Logs` folder, on the computer that shared
+A room opened from Share Project writes what it does and when (who joins, each change it orders,
+each one it refuses and why) to `collab-room.log` in FilmCraft's `Logs` folder, on the computer that shared
 the project. A change that was not applied is also in FilmCraft's own log there.
 
 | Where | What |
@@ -114,6 +116,9 @@ Use it with people you trust, on a network you trust.
 - A change that arrives from the room is checked less than a project file opened from disk.
 - The room keeps the project in memory only: a minute and a half after the last person leaves, the
   shared document is gone unless someone saved it.
+- Whether someone still works on what they have selected is seen from the Timeline panel: while
+  that panel is not shown at theirs, their clips stay held or free as they were when it was last
+  shown.
 - Someone who comes back after a lost connection is someone new to the room: the others see them
   leave and join, and what they held was free meanwhile. A change made without a connection is
   sent later, so it can find the clip changed by someone else: the room refuses it then, as it

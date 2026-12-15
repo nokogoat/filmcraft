@@ -19,10 +19,16 @@ use std::time::{Duration, Instant};
 /// A line longer than this is not a message of ours (the largest is a whole project).
 const MAX_LINE: u64 = 256 << 20;
 
-/// How long nothing is sent before a line goes to the room only to say the connection is alive.
-const PING_EVERY: Duration = Duration::from_secs(2);
-/// How long the room may say nothing (it answers every ping) before the connection counts as lost.
-const SILENT: Duration = Duration::from_secs(8);
+/// How a connection is watched.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// How often a line goes to the room only to be answered.
+    ping: Duration,
+    /// How long the room may say nothing (it answers every ping) before the connection counts as lost.
+    silent: Duration,
+}
+
+const PACE: Pace = Pace { ping: Duration::from_secs(2), silent: Duration::from_secs(8) };
 /// The size past which the room's log starts over instead of growing.
 const ROOM_LOG_STARTS_OVER: u64 = 4 << 20;
 
@@ -55,7 +61,7 @@ fn start_with(session: &mut Session, collab: &Collab, ctx: &egui::Context, cache
     let (relay, wake) = (collab.relay.clone(), ctx.clone());
     std::thread::Builder::new()
         .name("collab-link".into())
-        .spawn(move || keep_connected(stream, &relay, own.as_ref(), &events, &outgoing, &wake))
+        .spawn(move || keep_connected(stream, &relay, own.as_ref(), &events, &outgoing, &wake, PACE))
         .map_err(|e| e.to_string())?;
     // `false` once the thread above has given the connection up
     let send = move |line: String| lines.send(line).is_ok();
@@ -124,8 +130,16 @@ fn read_lines(from: Stamped, events: &Sender<LinkEvent>, wake: &egui::Context) {
 /// One connection to the room at a time, for as long as the session wants one. Lines to send come
 /// from `outgoing`; the room's lines and what becomes of the connection go to `events`, in the order
 /// it happens. A connection is lost when it closes, when a write fails or when the room has said
-/// nothing for [`SILENT`]; another is tried for [`GIVE_UP`], then `events` is dropped: collaboration stops.
-fn keep_connected(mut stream: TcpStream, relay: &str, own: Option<&OwnRoom>, events: &Sender<LinkEvent>, outgoing: &Receiver<String>, wake: &egui::Context) {
+/// nothing for `pace.silent`; another is tried for [`GIVE_UP`], then `events` is dropped: collaboration stops.
+fn keep_connected(
+    mut stream: TcpStream,
+    relay: &str,
+    own: Option<&OwnRoom>,
+    events: &Sender<LinkEvent>,
+    outgoing: &Receiver<String>,
+    wake: &egui::Context,
+    pace: Pace,
+) {
     let ping = filmcraft_engine::collab::ping_line();
     // the first connection opens with the session's `Hello`, like each one after it
     let mut greeted = false;
@@ -135,19 +149,22 @@ fn keep_connected(mut stream: TcpStream, relay: &str, own: Option<&OwnRoom>, eve
     loop {
         // small messages, sent as they come
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(SILENT));
+        let _ = stream.set_write_timeout(Some(pace.silent));
         let (since, heard) = (Instant::now(), Arc::new(AtomicU64::new(0)));
         let reader = stream.try_clone().ok().and_then(|from| {
             let (from, events, wake) = (Stamped { from, since, heard: heard.clone() }, events.clone(), wake.clone());
             std::thread::Builder::new().name("collab-reader".into()).spawn(move || read_lines(from, &events, &wake)).ok()
         });
-        let mut said = Instant::now();
+        // The room answers a ping and nothing else for sure: what this person sends is passed on to the others, not
+        // back. So a ping goes out on time whatever else is sent, or whoever keeps sending (a pointer that moves)
+        // while the others are idle would hear nothing and take a good connection for a lost one.
+        let mut pinged = Instant::now();
         let let_go = loop {
             let silent = since.elapsed().saturating_sub(Duration::from_millis(heard.load(Ordering::Relaxed)));
-            if reader.as_ref().is_none_or(std::thread::JoinHandle::is_finished) || silent > SILENT {
+            if reader.as_ref().is_none_or(std::thread::JoinHandle::is_finished) || silent > pace.silent {
                 break false;
             }
-            match outgoing.recv_timeout(Duration::from_millis(200)) {
+            match outgoing.recv_timeout(pace.ping.min(Duration::from_millis(200))) {
                 // A line written before the session knew of the new connection belongs to the old one: the session
                 // says again what matters, after its `Hello`.
                 Ok(line) if !greeted && !filmcraft_engine::collab::is_hello(&line) => {}
@@ -157,16 +174,15 @@ fn keep_connected(mut stream: TcpStream, relay: &str, own: Option<&OwnRoom>, eve
                     if stream.write_all(line.as_bytes()).is_err() {
                         break false;
                     }
-                    said = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break true,
             }
-            if greeted && said.elapsed() >= PING_EVERY {
+            if greeted && pinged.elapsed() >= pace.ping {
                 if stream.write_all(format!("{ping}\n").as_bytes()).is_err() {
                     break false;
                 }
-                said = Instant::now();
+                pinged = Instant::now();
             }
         };
         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -483,6 +499,38 @@ mod tests {
         let written: u64 = walk(&cache);
         assert_eq!(written, 0, "nothing of it is on this disk");
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_keeps_sending_is_not_taken_for_a_lost_one() {
+        // a room where the others are idle: it answers pings and has nothing else to say
+        let room = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = room.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = room.accept() else { return };
+            let (ping, pong) = (filmcraft_engine::collab::ping_line(), filmcraft_engine::collab::pong_line());
+            for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
+                if line == ping && writeln!(stream, "{pong}").is_err() {
+                    return;
+                }
+            }
+        });
+        let stream = TcpStream::connect(&address).unwrap();
+        let (events, heard) = std::sync::mpsc::channel();
+        let (lines, outgoing) = std::sync::mpsc::channel();
+        let pace = Pace { ping: Duration::from_millis(20), silent: Duration::from_millis(300) };
+        let link = std::thread::spawn(move || keep_connected(stream, &address, None, &events, &outgoing, &egui::Context::default(), pace));
+        lines.send(serde_json::json!({"t": "hello", "name": "A", "version": "v"}).to_string()).unwrap();
+        // someone who moves the pointer says where it is many times a second, for longer than the silence that
+        // means a lost connection
+        let until = Instant::now() + pace.silent * 4;
+        while Instant::now() < until {
+            lines.send(serde_json::json!({"t": "presence", "state": {}}).to_string()).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(lines);
+        link.join().unwrap();
+        assert!(!heard.try_iter().any(|e| matches!(e, LinkEvent::Down)), "the connection was good all along");
     }
 
     #[test]

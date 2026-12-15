@@ -142,6 +142,8 @@ pub struct Collab {
     refusals: u64,
     /// The clips this session last asked the room to hold: its selection.
     asked: Vec<u64>,
+    /// This person has done nothing for a while: what they have selected is not held (see [`Session::collab_rest`]).
+    resting: bool,
     /// The media files in the room's store, by the path the project names them by.
     media: BTreeMap<String, MediaInfo>,
     /// Paths with a transfer asked for (or failed, or sent from here): not asked again.
@@ -424,8 +426,8 @@ impl Collab {
         self.held.iter().filter(|(site, _)| **site != client.site).flat_map(|(site, ids)| ids.iter().map(|id| (*id, *site))).collect()
     }
 
-    /// Holding follows the selection: what this person selects is theirs until they select
-    /// something else, and what somebody else holds cannot be selected here.
+    /// Holding follows the selection while its person works: what they select is theirs until they select
+    /// something else or rest ([`Session::collab_rest`]), and what somebody else holds cannot be selected here.
     fn sync_holds(&mut self, s: &mut Session) -> Result<(), String> {
         if !matches!(self.state, State::Live(_)) {
             return Ok(());
@@ -434,9 +436,14 @@ impl Collab {
         if let Some(site) = s.state.selection.iter().find_map(|c| others.get(&c.0)) {
             let who = self.peers.get(site).cloned().unwrap_or_else(|| "Someone else".into());
             s.state.selection.retain(|c| !others.contains_key(&c.0));
-            s.toast(format!("{who} is working on that clip"));
+            // someone at rest did not just try to take it: they see it is no longer selected
+            if !self.resting {
+                s.toast(format!("{who} is working on that clip"));
+            }
         }
-        let mut mine: Vec<u64> = s.state.selection.iter().map(|c| c.0).collect();
+        // A selection left where it was holds nothing: a clip that was moved stays selected, and would keep the
+        // others away from it, and from what is around it, for as long as its person looks elsewhere.
+        let mut mine: Vec<u64> = if self.resting { Vec::new() } else { s.state.selection.iter().map(|c| c.0).collect() };
         mine.sort_unstable();
         mine.dedup();
         if mine != self.asked {
@@ -663,6 +670,7 @@ impl Session {
             refused: None,
             refusals: 0,
             asked: Vec::new(),
+            resting: false,
             media: BTreeMap::new(),
             media_busy: BTreeSet::new(),
             media_seen: None,
@@ -717,6 +725,15 @@ impl Session {
             c.said = Some(data.clone());
             // a failure is the host giving the connection up: the next pump reports it
             let _ = c.send(&ClientMsg::Presence { data });
+        }
+    }
+
+    /// Say whether this person is at rest: they have done nothing for a while. What they have selected is then
+    /// free for the others, and theirs again when they go on, unless somebody took it meanwhile. A session nobody
+    /// says this to is never at rest.
+    pub fn collab_rest(&mut self, resting: bool) {
+        if let Some(collab) = &mut self.collab {
+            collab.resting = resting;
         }
     }
 
